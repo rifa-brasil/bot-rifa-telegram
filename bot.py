@@ -292,6 +292,10 @@ def init_db():
             if col not in winner_columns:
                 con.execute(f"ALTER TABLE winners ADD COLUMN {col} {declaration}")
         # Migraciones compatibles con bases de datos creadas por versiones anteriores.
+        winner_columns = {r[1] for r in con.execute("PRAGMA table_info(winners)")}
+        for col, declaration in [("prize_status", "TEXT NOT NULL DEFAULT 'announced'"), ("pix_key", "TEXT DEFAULT ''"), ("payout_receipt_file_id", "TEXT DEFAULT ''")]:
+            if col not in winner_columns:
+                con.execute(f"ALTER TABLE winners ADD COLUMN {col} {declaration}")
         raffle_columns = {r[1] for r in con.execute("PRAGMA table_info(raffles)")}
         if "prize_value" not in raffle_columns:
             con.execute("ALTER TABLE raffles ADD COLUMN prize_value TEXT DEFAULT ''")
@@ -861,6 +865,11 @@ def build_public_results():
                LEFT JOIN bot_users bu ON bu.user_id=w.user_id
                ORDER BY w.announced_at DESC,w.id DESC"""
         ).fetchall()
+        lottery_columns = {r[1] for r in con.execute("PRAGMA table_info(lottery_results)")}
+        if "fireball" not in lottery_columns:
+            con.execute("ALTER TABLE lottery_results ADD COLUMN fireball TEXT DEFAULT ''")
+        if "fetched_at" not in lottery_columns:
+            con.execute("ALTER TABLE lottery_results ADD COLUMN fetched_at TEXT DEFAULT ''")
         draws = con.execute(
             "SELECT draw_date,draw_type,result,fireball FROM lottery_results ORDER BY draw_date DESC,fetched_at DESC"
         ).fetchall()
@@ -915,18 +924,18 @@ def build_user_stats(uid, action):
     with db() as con:
         if action == "plays":
             rows = con.execute(
-                "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id DESC",
+                "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id ASC",
                 (uid,)
             ).fetchall()
             winner_rows = con.execute(
-                "SELECT raffle_id,number,prize_received,prize_status FROM winners WHERE user_id=? ORDER BY id DESC",
+                "SELECT raffle_id,number FROM winners WHERE user_id=? ORDER BY id ASC",
                 (uid,)
             ).fetchall()
             winning_numbers = {}
             for winner_row in winner_rows:
                 winning_numbers.setdefault(int(winner_row["raffle_id"]), set()).add(int(winner_row["number"]))
             pending = con.execute(
-                "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at DESC LIMIT 20",
+                "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
                 (uid,)
             ).fetchall()
             blocks = []
@@ -946,7 +955,7 @@ def build_user_stats(uid, action):
             empty = "Todavía no tienes jugadas registradas."
         elif action == "prizes":
             rows = con.execute(
-                "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id WHERE w.user_id=? ORDER BY w.id DESC LIMIT 30",
+                "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id WHERE w.user_id=? ORDER BY w.id ASC",
                 (uid,)
             ).fetchall()
             blocks = [f"🏆 *Lista:* {r['raffle_name']}\n🎯 *Número ganador:* {int(r['number']):02d}\n💰 *Monto del premio:* {format_brl(raffle_prize_amount(r))}\n📌 *Estado:* {'RECIBIDO' if r['prize_received'] else 'PENDIENTE DE CONFIRMACIÓN'}" for r in rows]
@@ -958,7 +967,7 @@ def build_user_stats(uid, action):
                 (uid,)
             ).fetchall()
             pending = con.execute(
-                "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at DESC LIMIT 20",
+                "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
                 (uid,)
             ).fetchall()
             blocks = [f"💳 *Lista:* {r['raffle_name']}\n🔢 *Números:* {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))}\n💰 *Importe:* {float(r['amount']):.2f} {CURRENCY}\n📌 *Estado:* {str(r['status']).upper()}" for r in rows]
@@ -1928,7 +1937,7 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if not rows:
             await msg.reply_text("No hay listas registradas.", reply_markup=admin_keyboard())
         else:
-            keyboard = admin_list_grid_keyboard(rows, "adminstats", "📊")
+            keyboard = admin_list_grid_keyboard(rows, "adminstats", "📊", include_back=False, extra_rows=[[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:stats"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]])
             await msg.reply_text("Selecciona cualquier lista para consultar sus estadísticas, estén abiertas o cerradas:", reply_markup=keyboard)
     elif action == "winner":
         with db() as con:
@@ -1973,7 +1982,7 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if not rows:
             await msg.reply_text("Todavía no hay listas registradas.", reply_markup=admin_keyboard())
         else:
-            keyboard = admin_list_grid_keyboard(rows, "adminhistory", "📚")
+            keyboard = admin_list_grid_keyboard(rows, "adminhistory", "📚", include_back=False, extra_rows=[[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:history"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]])
             await msg.reply_text("Selecciona la lista cuyo historial de jugadas deseas revisar:", reply_markup=keyboard)
 
 
@@ -3350,16 +3359,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with db() as con:
             if action == "plays":
                 rows = con.execute(
-                    "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id DESC LIMIT 30",
+                    "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id ASC",
                     (uid,)
                 ).fetchall()
                 pending = con.execute(
-                    "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at DESC LIMIT 20",
+                    "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
                     (uid,)
                 ).fetchall()
             elif action == "prizes":
                 rows = con.execute(
-                    "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id WHERE w.user_id=? ORDER BY w.id DESC LIMIT 30",
+                    "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id WHERE w.user_id=? ORDER BY w.id ASC",
                     (uid,)
                 ).fetchall()
             elif action == "payments":
@@ -3368,7 +3377,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     (uid,)
                 ).fetchall()
                 pending = con.execute(
-                    "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at DESC LIMIT 20",
+                    "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
                     (uid,)
                 ).fetchall()
         if action == "history":
@@ -3778,7 +3787,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not rows:
                 await q.message.reply_text("No hay listas registradas.", reply_markup=admin_back_keyboard())
             else:
-                keyboard = admin_list_grid_keyboard(rows, "adminstats", "📊")
+                keyboard = admin_list_grid_keyboard(rows, "adminstats", "📊", include_back=False, extra_rows=[[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:stats"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]])
                 await q.message.reply_text("Selecciona cualquier lista, abierta o cerrada, para consultar todas sus estadísticas:", reply_markup=keyboard)
         elif action == "winner":
             with db() as con:
@@ -3815,7 +3824,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not rows:
                 await q.message.reply_text("Todavía no hay listas registradas.", reply_markup=admin_back_keyboard())
             else:
-                keyboard = admin_list_grid_keyboard(rows, "adminhistory", "📚")
+                keyboard = admin_list_grid_keyboard(rows, "adminhistory", "📚", include_back=False, extra_rows=[[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:history"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]])
                 await q.message.reply_text("Selecciona la lista cuyo historial de jugadas deseas revisar:", reply_markup=keyboard)
         elif action == "back":
             context.user_data.pop("admin_flow", None)
@@ -3957,7 +3966,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🕒 <b>Fecha y hora de cierre:</b> {html.escape(closed_text)}\n"
             f"{winner_line}"
             f"👥 <b>Grupo:</b> <code>{st['group_id']}</code>",
-            parse_mode="HTML", reply_markup=admin_back_keyboard()
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:stats"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]])
         )
         return
 
@@ -4253,7 +4262,7 @@ async def send_history(update, context, raffle_id):
         ).fetchall()
     target = update.callback_query.message if update.callback_query else update.effective_message
     if not raffle:
-        await target.reply_text("No se encontró esa lista.", reply_markup=admin_keyboard())
+        await target.reply_text("No se encontró esa lista.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:history"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]]))
         return
     await target.reply_text(
         f"📚 HISTORIAL COMPLETO · {html.escape(raffle['name'])}\n"
@@ -4261,7 +4270,7 @@ async def send_history(update, context, raffle_id):
         parse_mode="HTML"
     )
     if not rows:
-        await target.reply_text("Esta lista todavía no tiene jugadas aprobadas ni rechazadas.", reply_markup=admin_keyboard())
+        await target.reply_text("Esta lista todavía no tiene jugadas aprobadas ni rechazadas.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:history"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]]))
         return
     winners_by_ticket = {}
     for winner_row in winners:
@@ -4318,7 +4327,7 @@ async def send_history(update, context, raffle_id):
         keyboard = InlineKeyboardMarkup([buttons])
         await target.reply_text(body, parse_mode="HTML", reply_markup=keyboard)
         await asyncio.sleep(0.03)
-    await target.reply_text("Fin del historial de esta lista.", reply_markup=admin_keyboard())
+    await target.reply_text("Fin del historial de esta lista.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver atrás", callback_data="admin:history"), InlineKeyboardButton("🏠 Volver al panel", callback_data="admin:back")]]))
 
 
 async def prize_receipt_photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
