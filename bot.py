@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 60
+Bot de rifas Telegram - versión 63
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -300,6 +300,9 @@ def init_db():
             pending_label TEXT DEFAULT ''
         );
         """)
+        activity_columns = {r[1] for r in con.execute("PRAGMA table_info(user_activity)")}
+        if "activity_until" not in activity_columns:
+            con.execute("ALTER TABLE user_activity ADD COLUMN activity_until TEXT DEFAULT ''")
         # Migración: registra si cada usuario conocido sigue en el canal.
         bot_user_columns = {r[1] for r in con.execute("PRAGMA table_info(bot_users)")}
         if "channel_member" not in bot_user_columns:
@@ -458,7 +461,7 @@ def get_active_raffle(group_id=None):
     group_id = group_id or DEFAULT_GROUP_ID
     with db() as con:
         row = con.execute(
-            "SELECT * FROM raffles WHERE group_id=? AND status='active' ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM raffles WHERE group_id=? AND status IN ('active','blocked') ORDER BY id DESC LIMIT 1",
             (group_id,)
         ).fetchone()
         return dict(row) if row else None
@@ -523,7 +526,7 @@ def set_playing_enabled(enabled):
 def participant_progress_label():
     """Texto compacto y no interactivo para informar el avance hacia 100 usuarios."""
     count = eligible_user_count()
-    return f"Miembros del canal: {count}"
+    return f"Usuarios registrados: {count}"
 
 
 def play_status_text():
@@ -704,12 +707,66 @@ async def refresh_channel_member_count(bot, enforce_minimum=True):
         return CHANNEL_MEMBER_COUNT
 
 
+async def get_three_counts(bot):
+    """Devuelve (usuarios registrados, canal, grupo), descontando bot y propietario."""
+    if not CHANNEL_CHAT_ID or not COMMUNITY_GROUP_ID:
+        return None
+    with db() as con:
+        registered = int(con.execute(
+            "SELECT COUNT(*) FROM bot_users WHERE channel_member=1"
+        ).fetchone()[0])
+    async def human_count(chat_id):
+        total = int(await bot.get_chat_member_count(chat_id=chat_id))
+        excluded = {int(bot.id)}
+        try:
+            admins = await bot.get_chat_administrators(chat_id=chat_id)
+            for a in admins:
+                if getattr(a, "status", None) == "creator":
+                    excluded.add(int(a.user.id))
+                    break
+        except Exception:
+            log.exception("No se pudo identificar al propietario del chat %s", chat_id)
+        return max(0, total - len(excluded))
+    channel = await human_count(CHANNEL_CHAT_ID)
+    group = await human_count(COMMUNITY_GROUP_ID)
+    return registered, channel, group
+
+
+async def synchronize_automatic_play_gate(bot):
+    """Solo habilita jugadas si los tres contadores son iguales y >=100."""
+    counts = await get_three_counts(bot)
+    if not counts:
+        set_playing_enabled(False)
+        return None
+    should_enable = counts[0] == counts[1] == counts[2] and counts[0] >= 100
+    was_enabled = is_playing_enabled()
+    set_playing_enabled(should_enable)
+    if should_enable and not was_enabled:
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"🎉 Jugadas habilitadas automáticamente. Los tres contadores coinciden: {counts[0]} usuarios.",
+                reply_markup=admin_keyboard()
+            )
+        except Exception:
+            log.exception("No se pudo avisar al administrador del desbloqueo automático")
+    elif not should_enable and was_enabled:
+        log.warning("Jugadas bloqueadas automáticamente por discrepancia o descenso del mínimo: %s", counts)
+    return counts
+
+
 async def channel_member_count_monitor(bot):
     """Revisa el total del canal cada minuto como respaldo de los eventos inmediatos."""
     while True:
         await asyncio.sleep(60)
         previous_count = eligible_user_count()
         current_count = await refresh_channel_member_count(bot)
+        try:
+            three_counts = await synchronize_automatic_play_gate(bot)
+            if three_counts:
+                log.info("Contadores de habilitación (bot/canal/grupo): %s", three_counts)
+        except Exception:
+            log.exception("No se pudieron sincronizar los tres contadores")
         if current_count is not None and current_count != previous_count:
             log.info("El contador cambió durante la comprobación automática: %s -> %s", previous_count, current_count)
             try:
@@ -1073,7 +1130,6 @@ def admin_keyboard():
             [KeyboardButton("👥 Historial"), KeyboardButton("🔑 Gestionar llaves PIX")],
             [KeyboardButton("🔒 Bloquear jugadas"), KeyboardButton("🔓 Desbloquear jugadas")],
             [KeyboardButton("💾 Crear respaldo"), KeyboardButton("♻️ Restaurar respaldo")],
-            [KeyboardButton("🔎 Consultar actividad")],
             [KeyboardButton("🛠️ Poner mantenimiento"), KeyboardButton("🟢 Restablecer servicio")],
             [KeyboardButton("🔄 Resetear lista"), KeyboardButton("🗑️ Borrar lista")],
         ],
@@ -1284,7 +1340,7 @@ def active_raffles(group_id):
     """
     with db() as con:
         rows = con.execute(
-            "SELECT * FROM raffles WHERE group_id=? AND status='active' ORDER BY id",
+            "SELECT * FROM raffles WHERE group_id=? AND status IN ('active','blocked') ORDER BY id",
             (group_id,)
         ).fetchall()
         if not rows:
@@ -1293,7 +1349,7 @@ def active_raffles(group_id):
             ).fetchone()[0]
             if int(configured_count or 0) == 0:
                 rows = con.execute(
-                    "SELECT * FROM raffles WHERE status='active' ORDER BY id"
+                    "SELECT * FROM raffles WHERE status IN ('active','blocked') ORDER BY id"
                 ).fetchall()
                 if rows:
                     groups = con.execute(
@@ -1318,7 +1374,7 @@ def raffle_selector_keyboard(raffles):
 
 def user_raffle_info_text(raffle_id):
     raffle = get_raffle(raffle_id)
-    if not raffle or raffle["status"] != "active":
+    if not raffle or raffle["status"] not in ("active", "blocked"):
         return None
     st = stats(raffle_id)
     return (
@@ -1616,7 +1672,7 @@ async def diagnostic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for r in by_group
         ) or "  • No hay listas registradas"
         await message.reply_text(
-            "🔎 DIAGNÓSTICO DEL BOT · V60\n"
+            "🔎 DIAGNÓSTICO DEL BOT · V63\n"
             f"Bot: @{me.username or 'sin_usuario'} (ID {me.id})\n"
             f"DB activa: {Path(DB_PATH).expanduser().resolve()}\n"
             f"GROUP_CHAT_ID configurado: {DEFAULT_GROUP_ID}\n"
@@ -2095,7 +2151,7 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             reply_markup=admin_keyboard()
         )
     elif action == "activity":
-        await msg.reply_text(build_activity_report(), parse_mode="HTML", reply_markup=admin_keyboard())
+        await msg.reply_text("👀 El seguimiento de actividad funciona automáticamente. No necesitas abrir ninguna opción.", reply_markup=admin_keyboard())
     elif action == "maintenance":
         report = build_activity_report()
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Confirmar mantenimiento y respaldo", callback_data="maintenance:confirm"), InlineKeyboardButton("Cancelar", callback_data="maintenance:cancel")]])
@@ -2115,8 +2171,11 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await record_user_activity(update, "mensaje recibido")
     msg = update.effective_message
+    if update.effective_user and not is_admin(update.effective_user.id):
+        label, seconds = _activity_for_message(update)
+        await record_user_activity(update, "mensaje recibido", label, seconds)
+        await refresh_admin_activity_message(context.bot)
     if not msg or not msg.text or msg.text.startswith("/"):
         return
     text = msg.text.strip()
@@ -2450,7 +2509,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     group_id = DEFAULT_GROUP_ID
     selected_id = context.user_data.get("selected_raffle_id")
     raffle = get_raffle(selected_id) if selected_id else None
-    if raffle and (raffle["group_id"] != group_id or raffle["status"] != "active"):
+    if raffle and (raffle["group_id"] != group_id or raffle["status"] not in ("active", "blocked")):
         raffle = None
         context.user_data.pop("selected_raffle_id", None)
     if not raffle:
@@ -2678,11 +2737,17 @@ async def send_number_request_from_picker(q, context, raffle_id, numbers):
             await q.answer("Tus jugadas están bloqueadas por el administrador.", show_alert=True)
             return
         if not is_playing_enabled():
-            await q.answer("Las jugadas están bloqueadas por el administrador.", show_alert=True)
+            await q.answer(
+                "Todavía no puedes enviar la selección: necesitamos 100 usuarios y que los contadores del bot, canal y grupo coincidan.",
+                show_alert=True
+            )
+            await q.message.reply_text(
+                "🔒 JUGADAS TEMPORALMENTE DESHABILITADAS\n\nPuedes consultar las listas y seleccionar números, pero todavía no puedes enviar tu selección ni iniciar una solicitud de pago. Para habilitar las jugadas, los tres contadores deben coincidir y alcanzar al menos 100 usuarios. ¡Gracias por tu interés!"
+            )
             return
     raffle = get_raffle(raffle_id)
-    if not raffle or raffle['status'] != 'active':
-        await q.answer("Esta lista ya no está activa.", show_alert=True)
+    if not raffle or raffle['status'] not in ('active', 'blocked'):
+        await q.answer("Esta lista ya no está disponible.", show_alert=True)
         return
     uname = q.from_user.username or ''
     name = q.from_user.full_name or q.from_user.first_name or 'Participante'
@@ -2773,9 +2838,25 @@ async def send_number_request_from_picker(q, context, raffle_id, numbers):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await record_user_activity(update, f"callback {q.data[:80] if q else 'sin datos'}")
     data = q.data or ""
+    activity_label, activity_seconds = _activity_duration_for_callback(data, context.user_data)
+    if not is_admin(q.from_user.id):
+        await record_user_activity(update, f"botón {data[:80]}", activity_label, activity_seconds)
+        await refresh_admin_activity_message(context.bot)
     uid = q.from_user.id
+    if data == "activity:refresh":
+        if not is_admin(uid):
+            await q.answer("No autorizado", show_alert=True); return
+        await q.answer("El aviso de actividad se gestiona automáticamente.")
+        return
+    if data == "activity:close":
+        if not is_admin(uid):
+            await q.answer("No autorizado", show_alert=True); return
+        with db() as con:
+            con.execute("DELETE FROM bot_settings WHERE setting_key IN ('live_activity_chat_id','live_activity_message_id')")
+        await q.answer("Seguimiento en vivo cerrado")
+        await q.message.edit_text("Seguimiento de actividad cerrado. Puedes volver al panel administrativo con /admin.")
+        return
     if MAINTENANCE_ACTIVE and not is_admin(uid):
         read_only_prefixes = ("userstats:", "userlists:", "userraffleinfo:", "publicresults")
         if not data.startswith(read_only_prefixes):
@@ -2855,8 +2936,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("Abre el bot en privado y verifica que estés unido al canal.", show_alert=True)
             return
         raffle = get_raffle(raffle_id)
-        if not raffle or raffle['status'] != 'active':
-            await q.answer("Esta lista ya no está activa.", show_alert=True)
+        if not raffle or raffle['status'] not in ('active', 'blocked'):
+            await q.answer("Esta lista ya no está disponible.", show_alert=True)
             return
         with db() as con:
             con.execute("BEGIN IMMEDIATE")
@@ -3419,7 +3500,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("Lista inválida.", show_alert=True)
             return
         raffle = get_raffle(raffle_id)
-        if not raffle or raffle["status"] != "active" or raffle not in active_raffles(DEFAULT_GROUP_ID):
+        if not raffle or raffle["status"] not in ("active", "blocked") or raffle not in active_raffles(DEFAULT_GROUP_ID):
             await q.answer("Esta lista ya no está disponible.", show_alert=True)
             return
         summary = user_raffle_info_text(raffle_id)
@@ -3434,7 +3515,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("Primero debes unirte al canal.", show_alert=True)
             await q.message.reply_text("🔒 Únete al canal y verifica tu acceso:", reply_markup=channel_join_keyboard())
             return
-        if not raffle or q.message.chat.type != "private" or raffle["status"] != "active":
+        if not raffle or q.message.chat.type != "private" or raffle["status"] not in ("active", "blocked"):
             await q.answer("Esta lista ya no está disponible.", show_alert=True)
             return
         context.user_data["selected_raffle_id"] = raffle_id
@@ -3811,58 +3892,42 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("Solo el administrador puede realizar esta acción.", show_alert=True)
             return
         block_action = data.startswith("raffleblock:")
-        new_status = "blocked" if block_action else "active"
-        old_status = "active" if block_action else "blocked"
         selected = data.split(":", 1)[1]
-        unlocked_names = []
-        with db() as con:
-            if selected == "all":
-                if not block_action:
-                    unlocked_names = [r["name"] for r in con.execute(
-                        "SELECT name FROM raffles WHERE status=? ORDER BY id", (old_status,)
-                    ).fetchall()]
-                cur = con.execute("UPDATE raffles SET status=? WHERE status=?", (new_status, old_status))
-                changed = cur.rowcount
-                if not block_action and changed == 0 and not is_playing_enabled():
-                    unlocked_names = [r["name"] for r in con.execute(
-                        "SELECT name FROM raffles WHERE status='active' ORDER BY id"
-                    ).fetchall()]
-                    changed = len(unlocked_names)
-                label = "todas las listas"
-            else:
-                try:
-                    raffle_id = int(selected)
-                except ValueError:
-                    await q.answer("Lista no válida.", show_alert=True)
-                    return
-                row = con.execute("SELECT name,status FROM raffles WHERE id=?", (raffle_id,)).fetchone()
-                valid_status = row and (row["status"] == old_status or (not block_action and row["status"] == "active" and not is_playing_enabled()))
-                if not valid_status:
-                    await q.answer("La lista ya no está disponible para esta acción.", show_alert=True)
-                    return
-                if row["status"] == old_status:
-                    con.execute("UPDATE raffles SET status=? WHERE id=?", (new_status, raffle_id))
-                changed = 1
-                label = f"{row['name']}"
-                if not block_action:
-                    unlocked_names = [row["name"]]
-        # El bloqueo general refleja si queda al menos una lista activa.
-        with db() as con:
-            active_count = int(con.execute("SELECT COUNT(*) FROM raffles WHERE status='active'").fetchone()[0])
-        set_playing_enabled(active_count > 0)
-        await q.answer("Listo")
-        if changed:
-            verb_done = "bloqueadas" if block_action else "desbloqueadas"
+        # Bloquear/desbloquear afecta únicamente al permiso de enviar jugadas;
+        # nunca cambia el estado de las listas ni su visibilidad.
+        if block_action:
+            set_playing_enabled(False)
+            label = "Todas las jugadas"
+            await q.answer("Jugadas bloqueadas")
             await q.message.reply_text(
-                f"{'🔒' if block_action else '🔓'} {label.capitalize()} {verb_done} correctamente.",
+                "🔒 Las jugadas están bloqueadas. Los participantes todavía pueden consultar las listas, ver información y seleccionar números, pero no pueden enviar la selección ni iniciar pagos.",
                 reply_markup=admin_keyboard()
             )
-            audit("raffles_blocked" if block_action else "raffles_unblocked",
-                  f"{label}; cantidad={changed}", uid)
-            if not block_action and unlocked_names:
-                await broadcast_unlocked_lists(context, unlocked_names)
-        else:
-            await q.message.reply_text("No había listas que cambiar en esa selección.", reply_markup=admin_keyboard())
+            audit("raffles_blocked", f"Bloqueo general manual; selección={selected}", uid)
+            return
+        # El desbloqueo manual no puede saltarse el mínimo automático.
+        try:
+            counts = await get_three_counts(context.bot)
+        except Exception:
+            counts = None
+        if not counts or not (counts[0] == counts[1] == counts[2] and counts[0] >= 100):
+            set_playing_enabled(False)
+            detail = "No se pudieron verificar los tres contadores." if not counts else (
+                f"Bot: {counts[0]} · Canal: {counts[1]} · Grupo: {counts[2]}"
+            )
+            await q.answer("Todavía no se cumple el mínimo", show_alert=True)
+            await q.message.reply_text(
+                "🔒 No se pueden habilitar las jugadas todavía. Los tres contadores deben coincidir y alcanzar al menos 100 usuarios.\n\n" + detail,
+                reply_markup=admin_keyboard()
+            )
+            return
+        set_playing_enabled(True)
+        await q.answer("Jugadas habilitadas")
+        await q.message.reply_text(
+            f"🔓 Jugadas habilitadas automáticamente: los tres contadores coinciden en {counts[0]} usuarios.",
+            reply_markup=admin_keyboard()
+        )
+        audit("raffles_unblocked", f"Desbloqueo autorizado por tres contadores: {counts}", uid)
         return
 
     if data.startswith("admin:"):
@@ -3926,7 +3991,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["awaiting_restore"] = True
             await q.message.reply_text("Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo en el próximo reinicio de Render.", reply_markup=admin_back_keyboard())
         elif action == "activity":
-            await q.message.reply_text(build_activity_report(), parse_mode="HTML", reply_markup=admin_back_keyboard())
+            await q.message.reply_text("👀 El seguimiento de actividad funciona automáticamente.", reply_markup=admin_keyboard())
         elif action == "maintenance":
             report = build_activity_report()
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Confirmar mantenimiento y respaldo", callback_data="maintenance:confirm"), InlineKeyboardButton("Cancelar", callback_data="maintenance:cancel")]])
@@ -5020,7 +5085,6 @@ ADMIN_MENU_ACTIONS = {
     "👥 Usuarios Registrados": "users",
     "🔒 Bloquear jugadas": "block",
     "🔓 Desbloquear jugadas": "unblock",
-    "🔎 Consultar actividad": "activity",
     "🛠️ Poner mantenimiento": "maintenance",
     "🟢 Restablecer servicio": "service",
     "🚫 Bloquear usuario": "block_user",
@@ -5043,56 +5107,135 @@ def maintenance_is_active():
     return MAINTENANCE_ACTIVE
 
 
+def _activity_duration_for_callback(data, user_data=None):
+    data = (data or "").lower()
+    if data.startswith(("picknum:", "pickpage:", "pickbusy:", "picksubmit:", "pickback:")):
+        return "👀 Está seleccionando números", 180
+    if data.startswith(("selectraffle:", "userraffleinfo:", "userlists:", "userlist:", "raffleinfo:")):
+        return "👀 Está consultando una lista y sus detalles", 120
+    if data.startswith(("keyrequest:", "pixkey:", "userpaid:", "pay:")):
+        return "👀 Está gestionando la llave o el pago", 180
+    if data.startswith(("receipt:", "proof:", "attach:", "prizepaid:")):
+        return "👀 Está adjuntando o gestionando un comprobante", 180
+    if data.startswith(("userstats:", "publicresults", "history:", "userhistory:")):
+        return "👀 Está consultando sus jugadas, premios o resultados", 120
+    if data.startswith(("support", "help")):
+        return "👀 Está usando la opción de ayuda", 120
+    return "👀 Está navegando por las opciones del bot", 60
+
+
+def _activity_for_message(update):
+    msg = getattr(update, "effective_message", None)
+    if msg and getattr(msg, "photo", None):
+        return "👀 Está enviando un comprobante o una imagen", 180
+    text = (getattr(msg, "text", "") or "").casefold()
+    if any(x in text for x in ("mis jugadas", "mis premios", "resultados y ganadores")):
+        return "👀 Está consultando sus jugadas, premios o resultados", 120
+    if any(x in text for x in ("seleccionar números", "selecciona los números")):
+        return "👀 Está seleccionando números", 180
+    if any(x in text for x in ("llave", "pago", "pix")):
+        return "👀 Está gestionando la llave o el pago", 180
+    return "👀 Está interactuando con el bot", 60
+
+
 def build_activity_report():
-    """Consulta estados que el bot puede observar; no afirma conocer acciones externas."""
+    """Construye el único aviso temporal de actividad para el chat del administrador."""
     now = now_utc()
-    lines = ["<b>🔎 CONSULTA DE ACTIVIDAD</b>"]
     with db() as con:
-        reservations = con.execute(
-            "SELECT nr.user_id,nr.name,nr.username,nr.raffle_id,r.name raffle_name,COUNT(*) qty,MIN(nr.expires_at) expires_at "
-            "FROM number_reservations nr LEFT JOIN raffles r ON r.id=nr.raffle_id GROUP BY nr.user_id,nr.raffle_id ORDER BY MIN(nr.expires_at)"
+        active = con.execute(
+            "SELECT user_id,first_name,username,pending_label,activity_until "
+            "FROM user_activity WHERE activity_until>? ORDER BY last_seen DESC LIMIT 40", (now.isoformat(),)
         ).fetchall()
-        pending = con.execute(
-            "SELECT q.user_id,q.name,q.username,q.id,q.status,q.created_at,r.name raffle_name,q.numbers_json "
-            "FROM requests q LEFT JOIN raffles r ON r.id=q.raffle_id "
-            "WHERE q.status NOT IN ('approved','rejected','cancelled','expired','completed') ORDER BY q.created_at DESC"
-        ).fetchall()
-        recent = con.execute(
-            "SELECT user_id,first_name,username,last_action,last_seen FROM user_activity ORDER BY last_seen DESC LIMIT 20"
-        ).fetchall()
-    if reservations or pending:
-        lines.append("\n<b>Operaciones pendientes:</b>")
-        for r in reservations:
-            lines.append(f"⏳ {html.escape(r['name'] or r['username'] or str(r['user_id']))} (ID <code>{r['user_id']}</code>) · {html.escape(r['raffle_name'] or 'Lista')} · {r['qty']} número(s) reservados")
-        for r in pending:
-            lines.append(f"💳 {html.escape(r['name'] or r['username'] or str(r['user_id']))} (ID <code>{r['user_id']}</code>) · {html.escape(r['raffle_name'] or 'Lista')} · estado: <b>{html.escape(r['status'])}</b>")
-    else:
-        lines.append("\n✅ No hay reservas ni solicitudes de pago pendientes registradas en este momento.")
-    lines.append("\n<b>Actividad reciente registrada por el bot:</b>")
-    if recent:
-        for r in recent:
-            label = r['first_name'] or r['username'] or str(r['user_id'])
-            lines.append(f"• {html.escape(label)} (ID <code>{r['user_id']}</code>) · {html.escape(r['last_action'])} · {html.escape(str(r['last_seen'])[:19].replace('T',' '))}")
-    else:
-        lines.append("Sin actividad reciente registrada todavía.")
-    lines.append("\n<i>El bot solo detecta reservas, solicitudes y acciones registradas en Telegram; no puede saber si una persona está leyendo la pantalla o realizando una transferencia dentro de su banco.</i>")
+    if not active:
+        return ""
+    lines = ["<b>👀 ACTIVIDAD EN VIVO</b>"]
+    for r in active:
+        name = r['first_name'] or ("@" + r['username'] if r['username'] else str(r['user_id']))
+        until = datetime.fromisoformat(r['activity_until'])
+        remaining = max(1, int((until-now).total_seconds()))
+        username = ("@" + r['username']) if r['username'] else "Sin usuario público"
+        lines.append(
+            f"\n👀 <b>{html.escape(name)}</b> ({html.escape(username)})"
+            f"\n{html.escape(r['pending_label'] or 'Está navegando por las opciones del bot')}"
+            f"\n<code>{remaining}s</code> · ID <code>{r['user_id']}</code>"
+        )
     return "\n".join(lines)
 
-
-async def record_user_activity(update, action):
+async def record_user_activity(update, action, label=None, duration=60):
     user = getattr(update, "effective_user", None)
     if not user:
         return
     try:
+        now = now_utc()
+        until = (now + timedelta(seconds=int(duration))).isoformat()
         with db() as con:
             con.execute(
-                "INSERT INTO user_activity(user_id,first_name,username,last_action,last_seen,pending_label) VALUES(?,?,?,?,?, '') "
-                "ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name,username=excluded.username,last_action=excluded.last_action,last_seen=excluded.last_seen",
-                (int(user.id), user.first_name or "", user.username or "", str(action)[:120], iso_now())
+                "INSERT INTO user_activity(user_id,first_name,username,last_action,last_seen,pending_label,activity_until) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name,username=excluded.username,last_action=excluded.last_action,last_seen=excluded.last_seen,pending_label=excluded.pending_label,activity_until=excluded.activity_until",
+                (int(user.id), user.first_name or "", user.username or "", str(action)[:120], now.isoformat(), label or "👀 Está navegando por las opciones del bot", until)
             )
     except sqlite3.OperationalError as exc:
         if "not authorized" not in str(exc).lower():
             log.debug("No se pudo registrar actividad del usuario %s: %s", user.id, exc)
+
+
+async def refresh_admin_activity_message(bot):
+    """Mantiene un único mensaje temporal: lo crea, edita o elimina automáticamente."""
+    try:
+        with db() as con:
+            rows = dict(con.execute(
+                "SELECT setting_key,setting_value FROM bot_settings "
+                "WHERE setting_key IN ('live_activity_chat_id','live_activity_message_id')"
+            ).fetchall())
+        chat_id = int(rows.get('live_activity_chat_id') or ADMIN_ID)
+        message_id = rows.get('live_activity_message_id')
+        report = build_activity_report()
+
+        if not report:
+            if message_id:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+                except Exception as exc:
+                    if "message to delete not found" not in str(exc).lower() and "message_id_invalid" not in str(exc).lower():
+                        log.debug("No se pudo retirar el aviso de actividad: %s", exc)
+                with db() as con:
+                    con.execute("DELETE FROM bot_settings WHERE setting_key IN ('live_activity_chat_id','live_activity_message_id')")
+            return
+
+        if message_id:
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id, message_id=int(message_id), text=report,
+                    parse_mode="HTML", reply_markup=None, disable_web_page_preview=True
+                )
+                return
+            except Exception as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                log.debug("El aviso anterior ya no se puede editar; se creará otro: %s", exc)
+                with db() as con:
+                    con.execute("DELETE FROM bot_settings WHERE setting_key='live_activity_message_id'")
+
+        sent = await bot.send_message(
+            chat_id=ADMIN_ID, text=report, parse_mode="HTML", disable_web_page_preview=True
+        )
+        with db() as con:
+            con.execute(
+                "INSERT INTO bot_settings(setting_key,setting_value) VALUES('live_activity_chat_id',?) "
+                "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (str(sent.chat_id),)
+            )
+            con.execute(
+                "INSERT INTO bot_settings(setting_key,setting_value) VALUES('live_activity_message_id',?) "
+                "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (str(sent.message_id),)
+            )
+    except Exception as exc:
+        log.debug("No se pudo actualizar el aviso automático de actividad: %s", exc)
+
+async def live_activity_refresh_loop(bot):
+    """Actualiza el aviso único cada 5 segundos y retira actividades vencidas."""
+    while True:
+        await asyncio.sleep(5)
+        await refresh_admin_activity_message(bot)
 
 
 async def send_status_announcement(app, operational=False):
@@ -5350,6 +5493,7 @@ async def main():
             log.error("No se pudo obtener el contador del canal al arrancar; se conserva el respaldo local.")
         # Mantiene el contador actualizado aunque no entren ni salgan usuarios.
         asyncio.create_task(channel_member_count_monitor(app.bot))
+        asyncio.create_task(live_activity_refresh_loop(app.bot))
         startup_context = type("Context", (), {"bot": app.bot})()
         await update_admin_counter(startup_context)
         await update_user_counters(startup_context)
