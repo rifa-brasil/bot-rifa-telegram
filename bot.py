@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 63
+Bot de rifas Telegram - versión 65
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -120,6 +120,9 @@ TELETHON_SESSION = os.getenv("TELETHON_SESSION", "")
 
 user_client = None
 db_lock = asyncio.Lock()
+# Una única tarea de indicador de escritura por participante; se cancela al enviar
+# la respuesta, al seleccionar otro participante o al vencer el tiempo máximo.
+ADMIN_TYPING_TASKS = {}
 
 
 def now_utc():
@@ -2163,10 +2166,49 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 
 
+async def _admin_typing_loop(bot, user_id, max_seconds=300):
+    """Muestra el indicador nativo de Telegram mientras el admin redacta soporte."""
+    task = asyncio.current_task()
+    deadline = asyncio.get_running_loop().time() + max_seconds
+    try:
+        while asyncio.get_running_loop().time() < deadline:
+            await bot.send_chat_action(chat_id=int(user_id), action="typing")
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.debug("No se pudo mostrar typing al participante %s: %s", user_id, exc)
+    finally:
+        if ADMIN_TYPING_TASKS.get(int(user_id)) is task:
+            ADMIN_TYPING_TASKS.pop(int(user_id), None)
+
+
+def start_admin_typing(bot, user_id):
+    """Inicia/reinicia el indicador de escritura para un participante."""
+    user_id = int(user_id)
+    old_task = ADMIN_TYPING_TASKS.get(user_id)
+    if old_task and not old_task.done():
+        old_task.cancel()
+    ADMIN_TYPING_TASKS[user_id] = asyncio.create_task(_admin_typing_loop(bot, user_id))
+
+
+def stop_admin_typing(user_id):
+    """Detiene el indicador de escritura al enviar o abandonar la respuesta."""
+    task = ADMIN_TYPING_TASKS.pop(int(user_id), None)
+    if task and not task.done():
+        task.cancel()
+
+
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if update.effective_user and not is_admin(update.effective_user.id):
-        label, seconds = _activity_for_message(update)
+        incoming_text = (getattr(msg, "text", "") or "").strip().casefold() if msg else ""
+        if incoming_text in {"🆘 ayuda / soporte", "ayuda / soporte"}:
+            label, seconds = "🆘 Está entrando a soporte", 300
+        elif context.user_data.get("awaiting_support"):
+            label, seconds = "🆘 Está enviando un mensaje por soporte", 300
+        else:
+            label, seconds = _activity_for_message(update)
         await record_user_activity(update, "mensaje recibido", label, seconds)
         await refresh_admin_activity_message(context.bot)
     if not msg or not msg.text or msg.text.startswith("/"):
@@ -2340,6 +2382,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     support_target = context.user_data.get("awaiting_support_reply")
     if is_admin(update.effective_user.id) and support_target:
         target_id = int(support_target)
+        stop_admin_typing(target_id)
         try:
             await context.bot.send_message(
                 chat_id=target_id,
@@ -3400,7 +3443,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (TypeError, ValueError):
             await q.answer("Identificador de participante inválido.", show_alert=True)
             return
+        # Si el admin cambia de participante, detén el indicador anterior.
+        previous_target = context.user_data.get("awaiting_support_reply")
+        if previous_target and int(previous_target) != target_id:
+            stop_admin_typing(int(previous_target))
         context.user_data["awaiting_support_reply"] = target_id
+        start_admin_typing(context.bot, target_id)
         await q.answer("Puedes escribir la respuesta.")
         await q.message.reply_text(
             f"✍️ Escribe la respuesta para el participante {target_id}. Se enviará directamente a su chat privado."
@@ -5178,27 +5226,24 @@ def _activity_for_message(update):
 
 
 def build_activity_report():
-    """Construye el único aviso temporal de actividad para el chat del administrador."""
-    now = now_utc()
+    """Devuelve un resumen de una sola línea, sin nombres ni mensajes por usuario."""
+    now = now_utc().isoformat()
     with db() as con:
-        active = con.execute(
-            "SELECT user_id,first_name,username,pending_label,activity_until "
-            "FROM user_activity WHERE activity_until>? ORDER BY last_seen DESC LIMIT 40", (now.isoformat(),)
-        ).fetchall()
-    if not active:
+        row = con.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN lower(COALESCE(pending_label,'')) LIKE '%soporte%' "
+            "OR lower(COALESCE(pending_label,'')) LIKE '%ayuda%' THEN 1 ELSE 0 END) AS support "
+            "FROM user_activity WHERE activity_until>?", (now,)
+        ).fetchone()
+    total = int(row["total"] or 0) if row else 0
+    support = int(row["support"] or 0) if row else 0
+    if total <= 0:
         return ""
-    lines = ["<b>👀 ACTIVIDAD EN VIVO</b>"]
-    for r in active:
-        name = r['first_name'] or ("@" + r['username'] if r['username'] else str(r['user_id']))
-        until = datetime.fromisoformat(r['activity_until'])
-        remaining = max(1, int((until-now).total_seconds()))
-        username = ("@" + r['username']) if r['username'] else "Sin usuario público"
-        lines.append(
-            f"\n👀 <b>{html.escape(name)}</b> ({html.escape(username)})"
-            f"\n{html.escape(r['pending_label'] or 'Está navegando por las opciones del bot')}"
-            f"\n<code>{remaining}s</code> · ID <code>{r['user_id']}</code>"
-        )
-    return "\n".join(lines)
+    user_word = "usuario" if total == 1 else "usuarios"
+    line = f"👀 {total} {user_word} interactuando con el bot"
+    if support:
+        line += f" · 🆘 {support} en soporte"
+    return line
 
 async def record_user_activity(update, action, label=None, duration=60):
     user = getattr(update, "effective_user", None)
