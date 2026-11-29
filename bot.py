@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 65
+Bot de rifas Telegram - versión 66
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -36,7 +36,7 @@ from telegram import (
 )
 from telegram.ext import (
     Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler,
-    ChatMemberHandler, ContextTypes, MessageHandler, filters
+    ChatMemberHandler, ContextTypes, MessageHandler, TypeHandler, filters
 )
 
 load_dotenv()
@@ -2199,18 +2199,46 @@ def stop_admin_typing(user_id):
         task.cancel()
 
 
-async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    if update.effective_user and not is_admin(update.effective_user.id):
+async def track_user_activity_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Registra TODA interacción privada del participante antes de ejecutar handlers.
+
+    Se ejecuta en un grupo de handlers independiente, así la actividad no depende
+    de qué pantalla o botón esté usando el administrador. Cada evento del usuario
+    renueva la sesión activa durante cinco minutos.
+    """
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    if not user or is_admin(user.id) or not chat or chat.type != "private":
+        return
+
+    msg = getattr(update, "effective_message", None)
+    query = getattr(update, "callback_query", None)
+    if query:
+        label, _ = _activity_duration_for_callback(query.data or "", context.user_data)
+        action = f"botón {str(query.data or '')[:80]}"
+    else:
         incoming_text = (getattr(msg, "text", "") or "").strip().casefold() if msg else ""
         if incoming_text in {"🆘 ayuda / soporte", "ayuda / soporte"}:
-            label, seconds = "🆘 Está entrando a soporte", 300
+            label = "🆘 Está entrando a soporte"
         elif context.user_data.get("awaiting_support"):
-            label, seconds = "🆘 Está enviando un mensaje por soporte", 300
+            label = "🆘 Está enviando un mensaje por soporte"
         else:
-            label, seconds = _activity_for_message(update)
-        await record_user_activity(update, "mensaje recibido", label, seconds)
-        await refresh_admin_activity_message(context.bot)
+            label, _ = _activity_for_message(update)
+        if msg and getattr(msg, "photo", None):
+            action = "envió una imagen"
+        elif msg and getattr(msg, "document", None):
+            action = "envió un documento"
+        else:
+            action = "mensaje o comando recibido"
+
+    # TTL amplio para que el indicador no desaparezca entre pasos de navegación,
+    # pausas normales de lectura o mientras el administrador usa su propio panel.
+    await record_user_activity(update, action, label, 300)
+    await refresh_admin_activity_message(context.bot)
+
+
+async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
     if not msg or not msg.text or msg.text.startswith("/"):
         return
     text = msg.text.strip()
@@ -2885,10 +2913,6 @@ async def send_number_request_from_picker(q, context, raffle_id, numbers):
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     data = q.data or ""
-    activity_label, activity_seconds = _activity_duration_for_callback(data, context.user_data)
-    if not is_admin(q.from_user.id):
-        await record_user_activity(update, f"botón {data[:80]}", activity_label, activity_seconds)
-        await refresh_admin_activity_message(context.bot)
     uid = q.from_user.id
     if data == "activity:refresh":
         if not is_admin(uid):
@@ -5263,8 +5287,8 @@ async def record_user_activity(update, action, label=None, duration=60):
             log.debug("No se pudo registrar actividad del usuario %s: %s", user.id, exc)
 
 
-async def refresh_admin_activity_message(bot):
-    """Mantiene un único mensaje temporal: lo crea, edita o elimina automáticamente."""
+async def refresh_admin_activity_message(bot, force_reposition=False):
+    """Mantiene un único aviso; opcionalmente lo recoloca al final del chat admin."""
     try:
         with db() as con:
             rows = dict(con.execute(
@@ -5285,6 +5309,19 @@ async def refresh_admin_activity_message(bot):
                 with db() as con:
                     con.execute("DELETE FROM bot_settings WHERE setting_key IN ('live_activity_chat_id','live_activity_message_id')")
             return
+
+        # Telegram no permite fijar una burbuja flotante en el borde inferior del chat.
+        # Si el administrador acaba de usar un botón, recolocamos el aviso: borramos
+        # el anterior y publicamos el mismo resumen de una sola línea al final del chat.
+        # Así nunca se acumulan avisos y siempre queda visible debajo de la acción admin.
+        if message_id and force_reposition:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+            except Exception as exc:
+                log.debug("No se pudo recolocar el aviso anterior de actividad: %s", exc)
+            with db() as con:
+                con.execute("DELETE FROM bot_settings WHERE setting_key='live_activity_message_id'")
+            message_id = None
 
         if message_id:
             try:
@@ -5315,11 +5352,24 @@ async def refresh_admin_activity_message(bot):
     except Exception as exc:
         log.debug("No se pudo actualizar el aviso automático de actividad: %s", exc)
 
+async def refresh_activity_after_admin_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tras cualquier acción privada del admin, deja el aviso al final del chat."""
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    if user and is_admin(user.id) and chat and chat.type == "private":
+        await refresh_admin_activity_message(context.bot, force_reposition=True)
+
+
 async def live_activity_refresh_loop(bot):
-    """Actualiza el aviso único cada 5 segundos y retira actividades vencidas."""
+    """Mantiene el aviso único independientemente de la navegación del administrador."""
     while True:
-        await asyncio.sleep(5)
-        await refresh_admin_activity_message(bot)
+        try:
+            await refresh_admin_activity_message(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Falló el ciclo de actualización de actividad en vivo")
+        await asyncio.sleep(3)
 
 
 async def send_status_announcement(app, operational=False):
@@ -5548,6 +5598,9 @@ async def main():
     app.add_handler(CommandHandler("id_grupo", group_id_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_error_handler(telegram_error_handler)
+    # Grupo -1: captura cada actualización privada antes de que un handler específico
+    # la procese. La actividad del usuario queda desacoplada del panel del administrador.
+    app.add_handler(TypeHandler(Update, track_user_activity_update), group=-1)
     app.add_handler(CommandHandler("nueva", new_raffle_cmd))
     app.add_handler(CommandHandler("ganador", winner_cmd))
     app.add_handler(CommandHandler("pick3", pick3_cmd))
@@ -5559,6 +5612,9 @@ async def main():
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, prize_receipt_photo_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
+    # Grupo 1: después de procesar cualquier botón o mensaje del administrador,
+    # recoloca el único aviso de actividad al final del chat sin dejar copias.
+    app.add_handler(TypeHandler(Update, refresh_activity_after_admin_update), group=1)
     try:
         await app.initialize()
         me = await app.bot.get_me()
