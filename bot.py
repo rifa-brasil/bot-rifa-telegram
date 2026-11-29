@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 66
+Bot de rifas Telegram - versión 67
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -2214,16 +2214,18 @@ async def track_user_activity_update(update: Update, context: ContextTypes.DEFAU
     msg = getattr(update, "effective_message", None)
     query = getattr(update, "callback_query", None)
     if query:
-        label, _ = _activity_duration_for_callback(query.data or "", context.user_data)
+        label, duration = _activity_duration_for_callback(query.data or "", context.user_data)
         action = f"botón {str(query.data or '')[:80]}"
     else:
         incoming_text = (getattr(msg, "text", "") or "").strip().casefold() if msg else ""
         if incoming_text in {"🆘 ayuda / soporte", "ayuda / soporte"}:
             label = "🆘 Está entrando a soporte"
+            duration = ACTIVITY_SUPPORT_SECONDS
         elif context.user_data.get("awaiting_support"):
             label = "🆘 Está enviando un mensaje por soporte"
+            duration = ACTIVITY_SUPPORT_SECONDS
         else:
-            label, _ = _activity_for_message(update)
+            label, duration = _activity_for_message(update)
         if msg and getattr(msg, "photo", None):
             action = "envió una imagen"
         elif msg and getattr(msg, "document", None):
@@ -2231,9 +2233,10 @@ async def track_user_activity_update(update: Update, context: ContextTypes.DEFAU
         else:
             action = "mensaje o comando recibido"
 
-    # TTL amplio para que el indicador no desaparezca entre pasos de navegación,
-    # pausas normales de lectura o mientras el administrador usa su propio panel.
-    await record_user_activity(update, action, label, 300)
+    # Cada interacción renueva el tiempo de actividad. Al no existir una señal
+    # de "salida del chat" en Telegram, la inactividad se detecta por expiración.
+    # Navegación normal: 45 s; selección/operaciones: 90 s; soporte: 120 s.
+    await record_user_activity(update, action, label, duration)
     await refresh_admin_activity_message(context.bot)
 
 
@@ -5218,35 +5221,42 @@ def maintenance_is_active():
     return MAINTENANCE_ACTIVE
 
 
+# Telegram no informa cuándo una persona cierra el chat o cambia de conversación.
+# Por eso usamos una ventana de inactividad breve y renovable con cada evento real.
+# El aviso se retira automáticamente cuando vence el último participante activo.
+ACTIVITY_IDLE_SECONDS = 45
+ACTIVITY_SUPPORT_SECONDS = 120
+
+
 def _activity_duration_for_callback(data, user_data=None):
     data = (data or "").lower()
     if data.startswith(("picknum:", "pickpage:", "pickbusy:", "picksubmit:", "pickback:")):
-        return "👀 Está seleccionando números", 180
+        return "👀 Está seleccionando números", 90
     if data.startswith(("selectraffle:", "userraffleinfo:", "userlists:", "userlist:", "raffleinfo:")):
-        return "👀 Está consultando una lista y sus detalles", 120
+        return "👀 Está consultando una lista y sus detalles", ACTIVITY_IDLE_SECONDS
     if data.startswith(("keyrequest:", "pixkey:", "userpaid:", "pay:")):
-        return "👀 Está gestionando la llave o el pago", 180
+        return "👀 Está gestionando la llave o el pago", 90
     if data.startswith(("receipt:", "proof:", "attach:", "prizepaid:")):
-        return "👀 Está adjuntando o gestionando un comprobante", 180
+        return "👀 Está adjuntando o gestionando un comprobante", 90
     if data.startswith(("userstats:", "publicresults", "history:", "userhistory:")):
-        return "👀 Está consultando sus jugadas, premios o resultados", 120
+        return "👀 Está consultando sus jugadas, premios o resultados", ACTIVITY_IDLE_SECONDS
     if data.startswith(("support", "help")):
-        return "👀 Está usando la opción de ayuda", 120
-    return "👀 Está navegando por las opciones del bot", 60
+        return "🆘 Está usando la opción de soporte", ACTIVITY_SUPPORT_SECONDS
+    return "👀 Está navegando por las opciones del bot", ACTIVITY_IDLE_SECONDS
 
 
 def _activity_for_message(update):
     msg = getattr(update, "effective_message", None)
-    if msg and getattr(msg, "photo", None):
-        return "👀 Está enviando un comprobante o una imagen", 180
+    if msg and (getattr(msg, "photo", None) or getattr(msg, "document", None)):
+        return "👀 Está enviando un comprobante o un archivo", 90
     text = (getattr(msg, "text", "") or "").casefold()
     if any(x in text for x in ("mis jugadas", "mis premios", "resultados y ganadores")):
-        return "👀 Está consultando sus jugadas, premios o resultados", 120
+        return "👀 Está consultando sus jugadas, premios o resultados", ACTIVITY_IDLE_SECONDS
     if any(x in text for x in ("seleccionar números", "selecciona los números")):
-        return "👀 Está seleccionando números", 180
+        return "👀 Está seleccionando números", 90
     if any(x in text for x in ("llave", "pago", "pix")):
-        return "👀 Está gestionando la llave o el pago", 180
-    return "👀 Está interactuando con el bot", 60
+        return "👀 Está gestionando la llave o el pago", 90
+    return "👀 Está interactuando con el bot", ACTIVITY_IDLE_SECONDS
 
 
 def build_activity_report():
