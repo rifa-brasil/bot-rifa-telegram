@@ -1223,7 +1223,7 @@ def admin_list_grid_keyboard(raffles, prefix, icon="🎟️", include_back=True,
 
 def admin_active_list_info(raffle_id):
     raffle = get_raffle(raffle_id)
-    if not raffle or raffle['status'] != 'active':
+    if not raffle or raffle['status'] not in ('active', 'blocked'):
         return None
     st = stats(raffle_id)
     return (
@@ -2033,16 +2033,12 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     if action in {"block", "unblock"}:
         target_status = "active" if action == "block" else "blocked"
         verb = "bloquear" if action == "block" else "desbloquear"
+        # Las listas bloqueadas siguen siendo listas activas y deben aparecer
+        # tanto en el panel de consulta como en los selectores de bloqueo.
         with db() as con:
             rows = [dict(r) for r in con.execute(
-                "SELECT id,name,status FROM raffles WHERE status=? ORDER BY id", (target_status,)
+                "SELECT id,name,status FROM raffles WHERE status IN ('active','blocked') ORDER BY id"
             ).fetchall()]
-            if action == "unblock" and not is_playing_enabled() and not rows:
-                # Compatibilidad con listas activas antiguas que estaban ocultas
-                # únicamente por el interruptor global.
-                rows = [dict(r) for r in con.execute(
-                    "SELECT id,name,status FROM raffles WHERE status='active' ORDER BY id"
-                ).fetchall()]
         if not rows:
             await msg.reply_text(
                 "No hay listas disponibles para " + verb + ".",
@@ -2091,10 +2087,7 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         context.user_data["admin_flow"] = {"kind": "create", "step": "name"}
         await msg.reply_text(admin_flow_prompt("name"), parse_mode="Markdown", reply_markup=raffle_name_keyboard())
     elif action == "active":
-        with db() as con:
-            rows = [dict(r) for r in con.execute(
-                "SELECT * FROM raffles WHERE status='active' ORDER BY id"
-            ).fetchall()]
+        rows = active_raffles(DEFAULT_GROUP_ID)
         if not rows:
             await msg.reply_text("No hay listas activas registradas.", reply_markup=admin_keyboard())
         else:
@@ -2526,6 +2519,13 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("🔒 No hay listas activas en este grupo.")
             return
 
+    if raffle["status"] == "blocked" and not is_admin(update.effective_user.id):
+        await msg.reply_text(
+            "🔒 El administrador bloqueó temporalmente las jugadas de esta lista. "
+            "Puedes seguir consultándola y marcando números, pero no enviar la selección.",
+            reply_markup=user_keyboard()
+        )
+        return
     numbers = list(dict.fromkeys(int(x.strip()) for x in text.split(",")))
     if any(n < 0 or n >= raffle["total_numbers"] for n in numbers):
         await msg.reply_text("Los números deben estar entre 00 y 99.")
@@ -2748,6 +2748,9 @@ async def send_number_request_from_picker(q, context, raffle_id, numbers):
     raffle = get_raffle(raffle_id)
     if not raffle or raffle['status'] not in ('active', 'blocked'):
         await q.answer("Esta lista ya no está disponible.", show_alert=True)
+        return
+    if raffle['status'] == 'blocked' and not is_admin(uid):
+        await q.answer("🔒 El administrador bloqueó temporalmente las jugadas de esta lista. Puedes seguir consultándola y marcando números.", show_alert=True)
         return
     uname = q.from_user.username or ''
     name = q.from_user.full_name or q.from_user.first_name or 'Participante'
@@ -3893,17 +3896,35 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         block_action = data.startswith("raffleblock:")
         selected = data.split(":", 1)[1]
-        # Bloquear/desbloquear afecta únicamente al permiso de enviar jugadas;
-        # nunca cambia el estado de las listas ni su visibilidad.
+        # El estado blocked conserva la lista visible para los usuarios y el
+        # administrador, pero impide enviar jugadas en esa lista concreta.
         if block_action:
-            set_playing_enabled(False)
-            label = "Todas las jugadas"
-            await q.answer("Jugadas bloqueadas")
+            with db() as con:
+                if selected == "all":
+                    con.execute("UPDATE raffles SET status='blocked' WHERE status='active'")
+                    set_playing_enabled(False)
+                    description = "Todas las listas"
+                else:
+                    try:
+                        raffle_id = int(selected)
+                    except ValueError:
+                        await q.answer("Lista inválida.", show_alert=True)
+                        return
+                    cur = con.execute(
+                        "UPDATE raffles SET status='blocked' WHERE id=? AND status='active'",
+                        (raffle_id,)
+                    )
+                    if cur.rowcount == 0:
+                        await q.answer("La lista ya está bloqueada o no está disponible.", show_alert=True)
+                        return
+                    raffle = con.execute("SELECT name FROM raffles WHERE id=?", (raffle_id,)).fetchone()
+                    description = raffle['name'] if raffle else f"Lista {raffle_id}"
+            await q.answer("Lista bloqueada" if selected != "all" else "Todas bloqueadas")
             await q.message.reply_text(
-                "🔒 Las jugadas están bloqueadas. Los participantes todavía pueden consultar las listas, ver información y seleccionar números, pero no pueden enviar la selección ni iniciar pagos.",
+                f"🔒 {description}: envío de jugadas bloqueado. La lista continúa visible; los participantes pueden consultar la información y marcar números, pero no enviar jugadas.",
                 reply_markup=admin_keyboard()
             )
-            audit("raffles_blocked", f"Bloqueo general manual; selección={selected}", uid)
+            audit("raffles_blocked", f"Bloqueo manual: {description}", uid)
             return
         # El desbloqueo manual no puede saltarse el mínimo automático.
         try:
@@ -3921,13 +3942,32 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=admin_keyboard()
             )
             return
+        with db() as con:
+            if selected == "all":
+                con.execute("UPDATE raffles SET status='active' WHERE status='blocked'")
+                description = "Todas las listas"
+            else:
+                try:
+                    raffle_id = int(selected)
+                except ValueError:
+                    await q.answer("Lista inválida.", show_alert=True)
+                    return
+                cur = con.execute(
+                    "UPDATE raffles SET status='active' WHERE id=? AND status='blocked'",
+                    (raffle_id,)
+                )
+                if cur.rowcount == 0:
+                    await q.answer("La lista no está bloqueada o no está disponible.", show_alert=True)
+                    return
+                raffle = con.execute("SELECT name FROM raffles WHERE id=?", (raffle_id,)).fetchone()
+                description = raffle['name'] if raffle else f"Lista {raffle_id}"
         set_playing_enabled(True)
-        await q.answer("Jugadas habilitadas")
+        await q.answer("Lista desbloqueada" if selected != "all" else "Todas desbloqueadas")
         await q.message.reply_text(
-            f"🔓 Jugadas habilitadas automáticamente: los tres contadores coinciden en {counts[0]} usuarios.",
+            f"🔓 {description}: envío de jugadas habilitado. Los tres contadores coinciden en {counts[0]} usuarios.",
             reply_markup=admin_keyboard()
         )
-        audit("raffles_unblocked", f"Desbloqueo autorizado por tres contadores: {counts}", uid)
+        audit("raffles_unblocked", f"Desbloqueo autorizado: {description}; contadores={counts}", uid)
         return
 
     if data.startswith("admin:"):
@@ -3943,8 +3983,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["admin_flow"] = {"kind": "create", "step": "name"}
             await q.message.reply_text(admin_flow_prompt("name"), parse_mode="Markdown", reply_markup=raffle_name_keyboard())
         elif action == "active":
-            with db() as con:
-                rows = [dict(r) for r in con.execute("SELECT * FROM raffles WHERE status='active' ORDER BY id").fetchall()]
+            rows = active_raffles(DEFAULT_GROUP_ID)
             if not rows:
                 await q.message.reply_text("No hay listas activas registradas.", reply_markup=admin_back_keyboard())
             else:
