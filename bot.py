@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 56
+Bot de rifas Telegram - versión 58
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -52,7 +52,10 @@ CHANNEL_CHAT_ID = int(os.getenv("CHANNEL_CHAT_ID", "0"))  # ID numérico del can
 CHANNEL_MEMBER_COUNT = None
 # Contador de respaldos en curso: durante ellos el monitor no debe cambiar el estado de las listas.
 BACKUP_IN_PROGRESS = 0
-CHANNEL_JOIN_URL = "https://t.me/+sRdEndX3bwszY2Ix"  # Enlace de acceso proporcionado
+CHANNEL_JOIN_URL = os.getenv("CHANNEL_JOIN_URL", "https://t.me/+sRdEndX3bwszY2Ix")
+# Grupo comunitario separado del grupo interno usado para organizar las rifas.
+COMMUNITY_GROUP_ID = int(os.getenv("COMMUNITY_GROUP_ID", "0"))
+COMMUNITY_GROUP_JOIN_URL = os.getenv("COMMUNITY_GROUP_JOIN_URL", "https://t.me/+didZDftOZAhmZjdh")
 # En Render, el disco persistente debe montarse normalmente en /var/data.
 # Si DB_PATH no se define, usamos esa ubicación en Render y el archivo local fuera de Render.
 # IMPORTANTE: /var/data solo es persistente si el servicio tiene un Persistent Disk montado allí.
@@ -760,6 +763,30 @@ async def has_channel_access(bot, user_id):
     return allowed
 
 
+async def community_access_status(bot, user_id):
+    """Comprueba pertenencia al grupo comunitario sin confundir errores de API con ausencia."""
+    if not COMMUNITY_GROUP_ID:
+        log.error("COMMUNITY_GROUP_ID no configurado; no se puede verificar el grupo comunitario")
+        return False, "config_missing"
+    try:
+        member = await bot.get_chat_member(chat_id=COMMUNITY_GROUP_ID, user_id=user_id)
+        status = member.status
+        if status in {"member", "administrator", "creator"} or (status == "restricted" and getattr(member, "is_member", False)):
+            return True, status
+        return False, status
+    except Exception as exc:
+        log.exception("No se pudo verificar membresía del usuario %s en grupo comunitario %s", user_id, COMMUNITY_GROUP_ID)
+        return False, f"api_error:{type(exc).__name__}"
+
+
+async def has_required_community_access(bot, user_id):
+    channel_ok, _ = await channel_access_status(bot, user_id)
+    if not channel_ok:
+        return False
+    group_ok, _ = await community_access_status(bot, user_id)
+    return group_ok
+
+
 async def channel_diagnostic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Diagnóstico del canal para el administrador, sin exponerlo a participantes."""
     if not update.effective_user or not is_admin(update.effective_user.id):
@@ -802,13 +829,31 @@ async def channel_diagnostic_cmd(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def require_channel(update, context):
+    """Mantiene el canal obligatorio y añade el grupo comunitario como segundo requisito."""
     user = update.effective_user
-    if user and await has_channel_access(context.bot, user.id):
-        return True
+    if user:
+        channel_ok, channel_reason = await channel_access_status(context.bot, user.id)
+        if channel_ok:
+            group_ok, group_reason = await community_access_status(context.bot, user.id)
+            if group_ok:
+                return True
+            if group_reason == "config_missing":
+                message = "⚠️ El grupo comunitario aún no está configurado por el administrador."
+            elif str(group_reason).startswith("api_error:"):
+                message = "⚠️ No pude verificar tu pertenencia al grupo. Avisa al administrador."
+            else:
+                message = "🔒 También debes unirte al grupo comunitario para utilizar el bot."
+        elif channel_reason == "config_missing":
+            message = "⚠️ El canal oficial aún no está configurado por el administrador."
+        elif str(channel_reason).startswith("api_error:"):
+            message = "⚠️ No pude verificar tu pertenencia al canal. Avisa al administrador."
+        else:
+            message = "🔒 Primero debes unirte al canal oficial y al grupo comunitario."
+    else:
+        message = "🔒 Debes unirte al canal oficial y al grupo comunitario."
     if update.effective_message:
         await update.effective_message.reply_text(
-            "🔒 Para participar y consultar tus listas/estadísticas, primero debes unirte al canal. "
-            "Después pulsa «Ya me uní · Verificar».",
+            message + " Después pulsa «Ya me uní · Verificar».",
             reply_markup=channel_join_keyboard()
         )
     return False
@@ -855,48 +900,41 @@ async def refresh_user_progress_panels(context, raffle_id):
 
 
 def build_public_results():
-    """Resultados históricos completos y ganadores con enlace directo a su chat."""
+    """Devuelve todos los ganadores guardados; los resultados externos son opcionales."""
     with db() as con:
         winners = con.execute(
-            """SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value,
-                      COALESCE(NULLIF(bu.username,''),'') AS current_username
-               FROM winners w
-               JOIN raffles r ON r.id=w.raffle_id
-               LEFT JOIN bot_users bu ON bu.user_id=w.user_id
+            """SELECT w.*, COALESCE(r.name,'Lista eliminada') AS raffle_name,
+                      COALESCE(r.prize,'Transferencia PIX') AS prize,
+                      COALESCE(r.prize_value,'') AS prize_value, COALESCE(r.price,0) AS price,
+                      COALESCE(r.total_numbers,100) AS total_numbers
+               FROM winners w LEFT JOIN raffles r ON r.id=w.raffle_id
                ORDER BY w.announced_at DESC,w.id DESC"""
         ).fetchall()
-        lottery_columns = {r[1] for r in con.execute("PRAGMA table_info(lottery_results)")}
-        if "fireball" not in lottery_columns:
-            con.execute("ALTER TABLE lottery_results ADD COLUMN fireball TEXT DEFAULT ''")
-        if "fetched_at" not in lottery_columns:
-            con.execute("ALTER TABLE lottery_results ADD COLUMN fetched_at TEXT DEFAULT ''")
-        draws = con.execute(
-            "SELECT draw_date,draw_type,result,fireball FROM lottery_results ORDER BY draw_date DESC,fetched_at DESC"
-        ).fetchall()
-    blocks = []
+        columns = {r[1] for r in con.execute("PRAGMA table_info(lottery_results)")}
+        if columns:
+            fireball_expr = "fireball" if "fireball" in columns else "'' AS fireball"
+            draws = con.execute(
+                f"SELECT draw_date,draw_type,result,{fireball_expr} FROM lottery_results ORDER BY draw_date DESC LIMIT 30"
+            ).fetchall()
+        else:
+            draws=[]
+    blocks=[]
     for row in winners:
-        username = (row["current_username"] or "").lstrip("@")
-        display = f"@{username}" if username else (row["name"] or "Ganador")
         status = "Premio recibido" if row["prize_received"] else "Entrega pendiente"
-        blocks.append(
-            "🏆 <b>GANADOR</b>\n"
-            f"🎟️ <b>Lista:</b> {html.escape(row['raffle_name'])}\n"
+        blocks.append("🏆 <b>GANADOR</b>\n"
+            f"🎟️ <b>Lista:</b> {html.escape(str(row['raffle_name']))}\n"
             f"🎯 <b>Número ganador:</b> {int(row['number']):02d}\n"
-            f"👤 <b>Usuario:</b> <a href=\"tg://user?id={int(row['user_id'])}\">{html.escape(display)}</a>\n"
-            f"💰 <b>Premio:</b> {html.escape(row['prize'] or 'Transferencia PIX')} · {format_brl(raffle_prize_amount(row))}\n"
+            f"👤 <b>Ganador:</b> <a href=\"tg://user?id={int(row['user_id'])}\">{html.escape(str(row['name'] or 'Participante'))}</a>\n"
+            f"💰 <b>Premio:</b> {html.escape(str(row['prize']))} · {html.escape(format_brl(raffle_prize_amount(row)))}\n"
             f"📌 <b>Estado:</b> {status}\n"
-            f"📅 <b>Fecha:</b> {html.escape(str(row['announced_at'] or '')[:19].replace('T',' '))}"
-        )
+            f"📅 <b>Fecha:</b> {html.escape(str(row['announced_at'] or 'No registrada')[:19].replace('T',' '))}")
     for row in draws:
-        blocks.append(
-            f"🎯 <b>Florida Pick 3</b>\n📅 {html.escape(row['draw_date'])} · "
-            f"{'Mediodía' if row['draw_type']=='M' else 'Noche'}: <b>{html.escape(row['result'])}</b>"
-            + (f" · Fireball: {html.escape(row['fireball'])}" if row['fireball'] else "")
-        )
-    return "📚 <b>RESULTADOS Y GANADORES</b>", (
-        "\n\n".join(blocks) if blocks else "Todavía no hay resultados ni ganadores publicados."
-    )
-
+        blocks.append("🎯 <b>FLORIDA PICK 3</b>\n"
+            f"📅 <b>Fecha:</b> {html.escape(str(row['draw_date']))}\n"
+            f"🕒 <b>Sorteo:</b> {'Mediodía' if row['draw_type']=='M' else 'Noche'}\n"
+            f"🔢 <b>Resultado:</b> {html.escape(str(row['result']))}"
+            + (f" · Fireball: {html.escape(str(row['fireball']))}" if row['fireball'] else ""))
+    return "📚 RESULTADOS Y GANADORES", "\n\n".join(blocks) if blocks else "Todavía no hay resultados ni ganadores registrados."
 
 
 
@@ -919,72 +957,78 @@ async def send_public_results(message):
         await message.reply_text(chunk, parse_mode="HTML", reply_markup=user_keyboard())
         await asyncio.sleep(0.04)
 
+def _safe_numbers_json(raw):
+    try:
+        values = json.loads(raw or "[]")
+        return [int(n) for n in values if 0 <= int(n) <= 99]
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+
+
 def build_user_stats(uid, action):
-    """Construye el historial solicitado para mostrarlo desde el panel principal."""
+    """Construye las consultas de usuario con HTML seguro y sin depender de joins internos."""
     with db() as con:
         if action == "plays":
             rows = con.execute(
-                "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id ASC",
-                (uid,)
+                """SELECT p.*, COALESCE(r.name, 'Lista eliminada') AS raffle_name
+                   FROM purchases p LEFT JOIN raffles r ON r.id=p.raffle_id
+                   WHERE p.user_id=? ORDER BY p.id ASC""", (uid,)
             ).fetchall()
             winner_rows = con.execute(
-                "SELECT raffle_id,number FROM winners WHERE user_id=? ORDER BY id ASC",
-                (uid,)
+                "SELECT raffle_id,number FROM winners WHERE user_id=? ORDER BY id ASC", (uid,)
             ).fetchall()
             winning_numbers = {}
-            for winner_row in winner_rows:
-                winning_numbers.setdefault(int(winner_row["raffle_id"]), set()).add(int(winner_row["number"]))
+            for wr in winner_rows:
+                winning_numbers.setdefault(int(wr["raffle_id"]), set()).add(int(wr["number"]))
             pending = con.execute(
-                "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
-                (uid,)
+                """SELECT rq.*, COALESCE(r.name, 'Lista eliminada') AS raffle_name
+                   FROM requests rq LEFT JOIN raffles r ON r.id=rq.raffle_id
+                   WHERE rq.user_id=? AND rq.status IN
+                   ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount',
+                    'payment_reported','awaiting_payment_receipt','claim_pending','expired')
+                   ORDER BY rq.created_at ASC, rq.id ASC""", (uid,)
             ).fetchall()
-            blocks = []
+            blocks=[]
             for r in rows:
-                played_numbers = [int(n) for n in json.loads(r["numbers_json"] or "[]")]
-                won_numbers = sorted(set(played_numbers) & winning_numbers.get(int(r["raffle_id"]), set()))
-                status_line = f"📌 *Estado:* {str(r['status']).upper()}"
-                if won_numbers:
-                    status_line += "\n🏆 *¡FUISTE GANADOR EN ESTA JUGADA!*\n🎯 *Número ganador:* " + ", ".join(f"{n:02d}" for n in won_numbers)
-                blocks.append(
-                    f"🎟️ *Lista:* {r['raffle_name']}\n"
-                    f"🔢 *Números jugados:* {', '.join(f'{n:02d}' for n in played_numbers)}\n"
-                    f"💰 *Importe:* {float(r['amount']):.2f} {CURRENCY}\n{status_line}"
-                )
-            blocks += [f"⏳ *Lista:* {r['raffle_name']}\n🔢 *Números solicitados:* {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))}\n💰 *Importe:* {float(r['total_amount'] or 0):.2f} {CURRENCY}\n📌 *Estado:* {str(r['status']).upper()}" for r in pending]
-            title = "🎟️ *MIS JUGADAS*"
-            empty = "Todavía no tienes jugadas registradas."
+                nums=_safe_numbers_json(r["numbers_json"])
+                won=sorted(set(nums) & winning_numbers.get(int(r["raffle_id"]), set()))
+                block=("🎟️ <b>JUGADA REGISTRADA</b>\n"
+                       f"📋 <b>Lista:</b> {html.escape(str(r['raffle_name']))}\n"
+                       f"🔢 <b>Números:</b> {', '.join(f'{n:02d}' for n in nums) or 'No disponibles'}\n"
+                       f"💰 <b>Importe:</b> {html.escape(format_brl(r['amount']))}\n"
+                       f"📌 <b>Estado:</b> {html.escape(str(r['status']).upper())}")
+                if won:
+                    block += "\n🏆 <b>¡FUISTE GANADOR EN ESTA JUGADA!</b>\n🎯 <b>Número ganador:</b> " + ", ".join(f"{n:02d}" for n in won)
+                blocks.append(block)
+            for r in pending:
+                nums=_safe_numbers_json(r["numbers_json"])
+                blocks.append("⏳ <b>SOLICITUD EN PROCESO</b>\n"
+                              f"📋 <b>Lista:</b> {html.escape(str(r['raffle_name']))}\n"
+                              f"🔢 <b>Números:</b> {', '.join(f'{n:02d}' for n in nums) or 'No disponibles'}\n"
+                              f"💰 <b>Importe:</b> {html.escape(format_brl(r['total_amount'] or 0))}\n"
+                              f"📌 <b>Estado:</b> {html.escape(str(r['status']).upper())}")
+            title, empty = "🎟️ MIS JUGADAS", "Todavía no tienes jugadas registradas."
         elif action == "prizes":
             rows = con.execute(
-                "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id WHERE w.user_id=? ORDER BY w.id ASC",
-                (uid,)
+                """SELECT w.*, COALESCE(r.name,'Lista eliminada') AS raffle_name,
+                          COALESCE(r.prize,'Premio entregado mediante transferencia PIX') AS prize,
+                          COALESCE(r.prize_value,'') AS prize_value, COALESCE(r.price,0) AS price,
+                          COALESCE(r.total_numbers,100) AS total_numbers
+                   FROM winners w LEFT JOIN raffles r ON r.id=w.raffle_id
+                   WHERE w.user_id=? ORDER BY w.id ASC""", (uid,)
             ).fetchall()
-            blocks = [f"🏆 *Lista:* {r['raffle_name']}\n🎯 *Número ganador:* {int(r['number']):02d}\n💰 *Monto del premio:* {format_brl(raffle_prize_amount(r))}\n📌 *Estado:* {'RECIBIDO' if r['prize_received'] else 'PENDIENTE DE CONFIRMACIÓN'}" for r in rows]
-            title = "🏆 *MIS PREMIOS*"
-            empty = "Todavía no tienes premios registrados."
-        elif action == "payments":
-            rows = con.execute(
-                "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id DESC LIMIT 40",
-                (uid,)
-            ).fetchall()
-            pending = con.execute(
-                "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
-                (uid,)
-            ).fetchall()
-            blocks = [f"💳 *Lista:* {r['raffle_name']}\n🔢 *Números:* {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))}\n💰 *Importe:* {float(r['amount']):.2f} {CURRENCY}\n📌 *Estado:* {str(r['status']).upper()}" for r in rows]
-            blocks += [f"⏳ *Lista:* {r['raffle_name']}\n🔢 *Números:* {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))}\n💰 *Importe:* {float(r['total_amount'] or 0):.2f} {CURRENCY}\n📌 *Estado:* {str(r['status']).upper()}" for r in pending]
-            title = "💳 *HISTORIAL DE PAGOS*"
-            empty = "Todavía no hay pagos ni solicitudes registrados."
+            blocks=[]
+            for r in rows:
+                blocks.append("🏆 <b>PREMIO GANADO</b>\n"
+                    f"🎟️ <b>Lista:</b> {html.escape(str(r['raffle_name']))}\n"
+                    f"🎯 <b>Número ganador:</b> {int(r['number']):02d}\n"
+                    f"🎁 <b>Premio:</b> {html.escape(str(r['prize']))}\n"
+                    f"💰 <b>Monto:</b> {html.escape(format_brl(raffle_prize_amount(r)))}\n"
+                    f"📌 <b>Estado:</b> {'RECIBIDO' if r['prize_received'] else 'PENDIENTE DE CONFIRMACIÓN'}\n"
+                    f"📅 <b>Fecha:</b> {html.escape(str(r['announced_at'] or 'No registrada')[:19].replace('T',' '))}")
+            title, empty = "🏆 MIS PREMIOS", "Todavía no tienes premios registrados. Cuando ganes una lista, aparecerá aquí."
         else:
-            rows = con.execute(
-                "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id ORDER BY w.announced_at DESC LIMIT 20"
-            ).fetchall()
-            results = con.execute(
-                "SELECT draw_date,draw_type,result,fireball FROM lottery_results ORDER BY draw_date DESC,fetched_at DESC LIMIT 10"
-            ).fetchall()
-            blocks = [f"🏆 *GANADOR*\n🎟️ *Lista:* {r['raffle_name']}\n🎯 *Número ganador:* {int(r['number']):02d}\n💰 *Premio:* {r['prize'] or 'Premio entregado mediante transferencia PIX'}\n📌 *Estado:* {'COMPROBANTE PUBLICADO' if r['prize_received'] else 'ENTREGA PENDIENTE'}" for r in rows]
-            blocks += [f"🎯 *FLORIDA PICK 3*\n📅 *Fecha:* {r['draw_date']}\n🕒 *Sorteo:* {'Mediodía' if r['draw_type']=='M' else 'Noche'}\n🔢 *Resultado:* {r['result']}" for r in results]
-            title = "📚 *RESULTADOS Y GANADORES*"
-            empty = "Todavía no hay resultados publicados."
+            raise ValueError(f"Acción de estadísticas desconocida: {action}")
     return title, "\n\n".join(blocks) if blocks else empty
 
 
@@ -2213,7 +2257,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await send_public_results(msg)
                 else:
                     title, body = build_user_stats(update.effective_user.id, menu_action)
-                    await msg.reply_text(title + "\n\n" + body, parse_mode="Markdown", reply_markup=user_keyboard())
+                    await msg.reply_text(title + "\n\n" + body, parse_mode="HTML", reply_markup=user_keyboard())
             except Exception:
                 log.exception("No se pudo mostrar la opción del panel de usuario: %s", menu_action)
                 await msg.reply_text(
@@ -2650,7 +2694,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await q.answer("Lista inválida.", show_alert=True)
             return
-        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_channel_access(context.bot, uid)):
+        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_required_community_access(context.bot, uid)):
             await q.answer("Abre el bot en privado y verifica tu acceso.", show_alert=True)
             return
         with db() as con:
@@ -2713,7 +2757,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await q.answer("Selección inválida.", show_alert=True)
             return
-        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_channel_access(context.bot, uid)):
+        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_required_community_access(context.bot, uid)):
             await q.answer("Abre el bot en privado y verifica que estés unido al canal.", show_alert=True)
             return
         raffle = get_raffle(raffle_id)
@@ -2801,7 +2845,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await q.answer("Lista inválida.", show_alert=True)
             return
-        if not is_admin(uid) and not await has_channel_access(context.bot, uid):
+        if not is_admin(uid) and not await has_required_community_access(context.bot, uid):
             await q.answer("Primero debes unirte al canal.", show_alert=True)
             return
         await send_number_request_from_picker(q, context, raffle_id, [])
@@ -2985,7 +3029,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "channel:check":
         allowed, reason = await channel_access_status(context.bot, uid)
-        if allowed:
+        group_allowed, group_reason = await community_access_status(context.bot, uid) if allowed else (False, "channel_required")
+        if allowed and group_allowed:
             before_count = eligible_user_count()
             q_user = q.from_user
             with db() as con:
@@ -3003,11 +3048,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("¡Acceso confirmado!")
             await q.message.reply_text("✅ Ya tienes acceso. Usa el menú para ver las listas.", reply_markup=user_keyboard())
         elif reason == "config_missing":
-            await q.answer("El canal aún no está configurado. Avisa al administrador.", show_alert=True)
-        elif str(reason).startswith("api_error:"):
-            await q.answer("El bot no pudo consultar el canal. Avisa al administrador para revisar permisos e ID del canal.", show_alert=True)
+            await q.answer("El canal no está configurado. Avisa al administrador.", show_alert=True)
+        elif group_reason == "config_missing":
+            await q.answer("El grupo comunitario aún no está configurado por el administrador.", show_alert=True)
+        elif str(group_reason).startswith("api_error:"):
+            await q.answer("No pude verificar el grupo. El administrador debe revisar el ID y los permisos del bot.", show_alert=True)
         else:
-            await q.answer("Telegram aún devuelve tu estado como no miembro. Confirma que te uniste al canal correcto y vuelve a verificar.", show_alert=True)
+            await q.answer("Debes unirte al canal y al grupo comunitario antes de verificar.", show_alert=True)
         return
 
     if data.startswith("keyrequest:"):
@@ -3254,7 +3301,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "userlists:menu":
-        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_channel_access(context.bot, uid)):
+        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_required_community_access(context.bot, uid)):
             await q.answer("Abre el bot en privado y verifica que estés unido al canal.", show_alert=True)
             return
         raffles = active_raffles(DEFAULT_GROUP_ID)
@@ -3269,7 +3316,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("userraffleinfo:"):
-        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_channel_access(context.bot, uid)):
+        if q.message.chat.type != "private" or (not is_admin(uid) and not await has_required_community_access(context.bot, uid)):
             await q.answer("Abre el bot en privado y verifica que estés unido al canal.", show_alert=True)
             return
         try:
@@ -3289,7 +3336,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("selectraffle:"):
         raffle_id = int(data.split(":", 1)[1])
         raffle = get_raffle(raffle_id)
-        if not is_admin(uid) and not await has_channel_access(context.bot, uid):
+        if not is_admin(uid) and not await has_required_community_access(context.bot, uid):
             await q.answer("Primero debes unirte al canal.", show_alert=True)
             await q.message.reply_text("🔒 Únete al canal y verifica tu acceso:", reply_markup=channel_join_keyboard())
             return
@@ -3315,7 +3362,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith(("available:", "progress:")):
         raffle_id = int(data.split(":", 1)[1])
         raffle = get_raffle(raffle_id)
-        if not raffle or (not is_admin(uid) and not await has_channel_access(context.bot, uid)):
+        if not raffle or (not is_admin(uid) and not await has_required_community_access(context.bot, uid)):
             await q.answer("Lista no disponible o acceso no autorizado.", show_alert=True)
             return
         with db() as con:
@@ -3347,64 +3394,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if q.message.chat.type != "private" or is_admin(uid):
             await q.answer("Esta opción es para participantes en privado.", show_alert=True)
             return
-        if not await has_channel_access(context.bot, uid):
-            await q.answer("Primero debes unirte al canal.", show_alert=True)
-            await q.message.reply_text("🔒 Únete al canal y verifica tu acceso:", reply_markup=channel_join_keyboard())
+        if not await has_required_community_access(context.bot, uid):
+            await q.answer("Debes unirte al canal y al grupo comunitario.", show_alert=True)
+            await q.message.reply_text("🔒 Únete a ambos espacios y verifica tu acceso:", reply_markup=channel_join_keyboard())
             return
         action = data.split(":", 1)[1]
         if action == "back":
             await q.answer()
             await q.message.reply_text("Menú principal", reply_markup=user_keyboard())
             return
-        with db() as con:
-            if action == "plays":
-                rows = con.execute(
-                    "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id ASC",
-                    (uid,)
-                ).fetchall()
-                pending = con.execute(
-                    "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
-                    (uid,)
-                ).fetchall()
-            elif action == "prizes":
-                rows = con.execute(
-                    "SELECT w.*,r.name AS raffle_name,r.prize,r.prize_value FROM winners w JOIN raffles r ON r.id=w.raffle_id WHERE w.user_id=? ORDER BY w.id ASC",
-                    (uid,)
-                ).fetchall()
-            elif action == "payments":
-                rows = con.execute(
-                    "SELECT p.*,r.name AS raffle_name FROM purchases p JOIN raffles r ON r.id=p.raffle_id WHERE p.user_id=? ORDER BY p.id DESC LIMIT 40",
-                    (uid,)
-                ).fetchall()
-                pending = con.execute(
-                    "SELECT rq.*,r.name AS raffle_name FROM requests rq JOIN raffles r ON r.id=rq.raffle_id WHERE rq.user_id=? AND rq.status IN ('awaiting_button','key_requested','awaiting_user_click','awaiting_payment_amount','payment_reported','awaiting_payment_receipt','claim_pending','expired') ORDER BY rq.created_at ASC",
-                    (uid,)
-                ).fetchall()
-        if action == "history":
+        try:
             await q.answer()
-            await send_public_results(q.message)
-            return
-        if action == "plays":
-            blocks = [f"🎟️ {r['raffle_name']} · Números: {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))} · {float(r['amount']):.2f} {CURRENCY} · {r['status']}" for r in rows]
-            blocks += [f"⏳ {r['raffle_name']} · Números: {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))} · {float(r['total_amount'] or 0):.2f} {CURRENCY} · pendiente" for r in pending]
-            body = "\n\n".join(blocks) if blocks else "Todavía no tienes jugadas registradas."
-            title = "🎟️ *MIS JUGADAS*"
-        elif action == "prizes":
-            blocks = [f"🏆 *Lista:* {r['raffle_name']}\n🎯 *Número ganador:* {int(r['number']):02d}\n💰 *Monto del premio:* {format_brl(raffle_prize_amount(r))}\n📌 *Estado:* {'RECIBIDO' if r['prize_received'] else 'PENDIENTE DE CONFIRMACIÓN'}" for r in rows]
-            body = "\n\n".join(blocks) if blocks else "Todavía no tienes premios registrados."
-            title = "🏆 *MIS PREMIOS*"
-        elif action == "payments":
-            blocks = [f"💳 *Lista:* {r['raffle_name']}\n🔢 *Números:* {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))}\n💰 *Importe:* {float(r['amount']):.2f} {CURRENCY}\n📌 *Estado:* {str(r['status']).upper()}" for r in rows]
-            blocks += [f"⏳ *Lista:* {r['raffle_name']}\n🔢 *Números:* {', '.join(f'{n:02d}' for n in json.loads(r['numbers_json']))}\n💰 *Importe:* {float(r['total_amount'] or 0):.2f} {CURRENCY}\n📌 *Estado:* {str(r['status']).upper()}" for r in pending]
-            body = "\n\n".join(blocks) if blocks else "Todavía no hay pagos ni solicitudes registrados."
-            title = "💳 *HISTORIAL DE PAGOS*"
-        else:
-            blocks = [f"🏆 *GANADOR*\n🎟️ *Lista:* {r['raffle_name']}\n🎯 *Número ganador:* {int(r['number']):02d}\n💰 *Premio:* {r['prize'] or 'Premio entregado mediante transferencia PIX'}\n📌 *Estado:* {'COMPROBANTE PUBLICADO' if r['prize_received'] else 'ENTREGA PENDIENTE'}" for r in rows]
-            blocks += [f"🎯 *FLORIDA PICK 3*\n📅 *Fecha:* {r['draw_date']}\n🕒 *Sorteo:* {'Mediodía' if r['draw_type']=='M' else 'Noche'}\n🔢 *Resultado:* {r['result']}" for r in results]
-            body = "\n\n".join(blocks) if blocks else "Todavía no hay resultados publicados."
-            title = "📚 *RESULTADOS Y GANADORES*"
-        await q.answer()
-        await q.message.reply_text(title + "\n\n" + body, parse_mode="Markdown", reply_markup=user_keyboard())
+            if action == "history":
+                await send_public_results(q.message)
+            elif action in {"plays", "prizes", "payments"}:
+                title, body = build_user_stats(uid, action)
+                await q.message.reply_text(title + "\n\n" + body, parse_mode="HTML", reply_markup=user_keyboard())
+            else:
+                await q.answer("Consulta desconocida.", show_alert=True)
+        except Exception:
+            log.exception("Falló la consulta userstats:%s para usuario %s", action, uid)
+            await q.message.reply_text(
+                "⚠️ No pude completar la consulta. El error quedó registrado para que el administrador pueda revisarlo.",
+                reply_markup=user_keyboard()
+            )
         return
 
     if data.startswith("userpaid:"):
@@ -4862,8 +4875,40 @@ ADMIN_MENU_ACTIONS = {
 def channel_join_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Unirme al canal", url=CHANNEL_JOIN_URL)],
-        [InlineKeyboardButton("✅ Ya me uní · Verificar", callback_data="channel:check")]
+        [InlineKeyboardButton("💬 Unirme al grupo", url=COMMUNITY_GROUP_JOIN_URL)],
+        [InlineKeyboardButton("✅ Ya me uní a ambos · Verificar", callback_data="channel:check")]
     ])
+
+
+async def group_id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Permite al administrador obtener el ID numérico del grupo desde el propio grupo."""
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Solo el administrador puede consultar este dato.")
+        return
+    chat = update.effective_chat
+    if not chat or chat.type not in {"group", "supergroup"}:
+        await update.effective_message.reply_text(
+            "Añade el bot al grupo comunitario, conviértelo en administrador y ejecuta /id_grupo dentro de ese grupo."
+        )
+        return
+    try:
+        bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
+        if bot_member.status not in {"administrator", "creator"}:
+            await update.effective_message.reply_text(
+                f"El grupo se detectó (ID {chat.id}), pero el bot todavía no es administrador. "
+                "Promuévelo a administrador y vuelve a ejecutar /id_grupo."
+            )
+            return
+        await update.effective_message.reply_text(
+            f"🆔 ID del grupo: <code>{chat.id}</code>\n"
+            f"Nombre: {html.escape(chat.title or 'Grupo')}\n"
+            f"Estado del bot: {html.escape(bot_member.status)}\n\n"
+            "Copia ese ID en Render como variable COMMUNITY_GROUP_ID. Mantén COMMUNITY_GROUP_JOIN_URL con el enlace de invitación.",
+            parse_mode="HTML"
+        )
+    except Exception as exc:
+        log.exception("No se pudo consultar el grupo comunitario")
+        await update.effective_message.reply_text(f"No pude consultar el grupo: {type(exc).__name__}: {exc}. Añade el bot como administrador e inténtalo otra vez.")
 
 def eligible_user_count():
     """Total de miembros del canal informado por Telegram; BD solo como respaldo inicial."""
@@ -4897,6 +4942,8 @@ async def main():
         )
     if not CHANNEL_CHAT_ID:
         log.warning("CHANNEL_CHAT_ID no configurado: publicaciones públicas de jugadas/ganador/comprobante desactivadas.")
+    if not COMMUNITY_GROUP_ID:
+        log.warning("COMMUNITY_GROUP_ID no configurado: el acceso de participantes permanecerá pendiente hasta configurar el ID del grupo comunitario.")
     await start_web_server()
 
     global user_client
@@ -4926,6 +4973,7 @@ async def main():
     app.add_handler(CommandHandler("listas", lists_cmd))
     app.add_handler(CommandHandler("diagnostico", diagnostic_cmd))
     app.add_handler(CommandHandler("diagnostico_canal", channel_diagnostic_cmd))
+    app.add_handler(CommandHandler("id_grupo", group_id_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_error_handler(telegram_error_handler)
     app.add_handler(CommandHandler("nueva", new_raffle_cmd))
