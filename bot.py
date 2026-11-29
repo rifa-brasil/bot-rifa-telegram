@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 59
+Bot de rifas Telegram - versión 60
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -1271,14 +1271,38 @@ def raffle_locked_until_prize_received(con, raffle_id):
 
 
 def active_raffles(group_id):
-    # Las listas bloqueadas o con el bloqueo general activo no se muestran a participantes.
-    if not is_playing_enabled():
-        return []
+    """Devuelve listas activas para consulta, sin confundirlas con el permiso de jugar.
+
+    La visibilidad de una lista depende de raffles.status. El interruptor global
+    playing_enabled controla las reservas/operaciones y se comprueba por separado
+    en los handlers de reserva y selección. Así, un valor global desincronizado
+    no hace que el panel anuncie falsamente que no existen listas.
+
+    Si GROUP_CHAT_ID cambió en Render y las listas antiguas conservan otro
+    group_id, se usa como compatibilidad el conjunto activo existente, pero solo
+    cuando no hay ninguna lista registrada para el group_id configurado.
+    """
     with db() as con:
         rows = con.execute(
             "SELECT * FROM raffles WHERE group_id=? AND status='active' ORDER BY id",
             (group_id,)
         ).fetchall()
+        if not rows:
+            configured_count = con.execute(
+                "SELECT COUNT(*) FROM raffles WHERE group_id=?", (group_id,)
+            ).fetchone()[0]
+            if int(configured_count or 0) == 0:
+                rows = con.execute(
+                    "SELECT * FROM raffles WHERE status='active' ORDER BY id"
+                ).fetchall()
+                if rows:
+                    groups = con.execute(
+                        "SELECT group_id,COUNT(*) AS total FROM raffles WHERE status='active' GROUP BY group_id ORDER BY group_id"
+                    ).fetchall()
+                    log.warning(
+                        "No hay listas asociadas al GROUP_CHAT_ID configurado (%s). Se muestran listas activas de grupos guardados en DB: %s",
+                        group_id, [(r['group_id'], r['total']) for r in groups]
+                    )
     return [dict(r) for r in rows]
 
 
@@ -1564,26 +1588,44 @@ async def diagnostic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Diagnóstico visible solo para el administrador del bot."""
     user = update.effective_user
     message = update.effective_message
-    chat = update.effective_chat
     if not user or not is_admin(user.id):
         await message.reply_text("⛔ No autorizado.")
         return
     try:
         me = await context.bot.get_me()
         with db() as con:
-            count = con.execute(
-                "SELECT COUNT(*) FROM raffles WHERE group_id=? AND status='active'",
-                (chat.id,)
-            ).fetchone()[0]
+            by_group = con.execute(
+                "SELECT group_id, status, COUNT(*) AS total FROM raffles GROUP BY group_id,status ORDER BY group_id,status"
+            ).fetchall()
+            configured_total = int(con.execute(
+                "SELECT COUNT(*) FROM raffles WHERE group_id=?", (DEFAULT_GROUP_ID,)
+            ).fetchone()[0])
+            configured_active = int(con.execute(
+                "SELECT COUNT(*) FROM raffles WHERE group_id=? AND status='active'", (DEFAULT_GROUP_ID,)
+            ).fetchone()[0])
+            all_total = int(con.execute("SELECT COUNT(*) FROM raffles").fetchone()[0])
+            playing_row = con.execute(
+                "SELECT setting_value FROM bot_settings WHERE setting_key='playing_enabled'"
+            ).fetchone()
+            maintenance_row = con.execute(
+                "SELECT setting_value FROM bot_settings WHERE setting_key='maintenance_mode'"
+            ).fetchone()
         webhook = await context.bot.get_webhook_info()
+        group_lines = "\n".join(
+            f"  • Grupo {r['group_id']} · {r['status']}: {r['total']}"
+            for r in by_group
+        ) or "  • No hay listas registradas"
         await message.reply_text(
-            "🔎 DIAGNÓSTICO DEL BOT\n"
+            "🔎 DIAGNÓSTICO DEL BOT · V60\n"
             f"Bot: @{me.username or 'sin_usuario'} (ID {me.id})\n"
-            f"Chat actual: {chat.id} ({chat.type})\n"
+            f"DB activa: {Path(DB_PATH).expanduser().resolve()}\n"
             f"GROUP_CHAT_ID configurado: {DEFAULT_GROUP_ID}\n"
-            f"Listas activas en este chat: {count}\n"
-            f"Webhook configurado: {'sí' if webhook.url else 'no'}\n"
-            "Si el chat actual y GROUP_CHAT_ID no coinciden, corrige GROUP_CHAT_ID en Render."
+            f"Listas en grupo configurado: {configured_total} (activas: {configured_active})\n"
+            f"Listas totales en la DB: {all_total}\n"
+            f"Jugadas habilitadas (playing_enabled): {playing_row[0] if playing_row else 'NO CONFIGURADO'}\n"
+            f"Mantenimiento: {maintenance_row[0] if maintenance_row else 'NO CONFIGURADO'}\n"
+            f"Distribución de listas por grupo/estado:\n{group_lines}\n"
+            f"Webhook configurado: {'sí' if webhook.url else 'no'}"
         )
     except Exception:
         log.exception("Falló /diagnostico")
