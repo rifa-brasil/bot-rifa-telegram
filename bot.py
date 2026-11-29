@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 58
+Bot de rifas Telegram - versión 59
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -19,6 +19,8 @@ import asyncio
 import logging
 import random
 import sqlite3
+import shutil
+import contextvars
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -97,6 +99,12 @@ PAY_BUTTON_MINUTES = 5   # Compatibilidad; el botón de pago no caduca
 CURRENCY = "R$"  # Todos los valores de la rifa se expresan en reales brasileños
 BACKUP_DIR = os.getenv("BACKUP_DIR", str(Path(DB_PATH).expanduser().parent / "backups"))
 BACKUP_TIMEZONE = os.getenv("BACKUP_TIMEZONE", "America/Sao_Paulo")
+MAINTENANCE_IMAGE = os.getenv("MAINTENANCE_IMAGE", str(Path(__file__).with_name("aviso_mantenimiento_v59.png")))
+OPERATIONAL_IMAGE = os.getenv("OPERATIONAL_IMAGE", str(Path(__file__).with_name("aviso_operativo_v59.png")))
+PENDING_RESTORE_PATH = Path(os.getenv("PENDING_RESTORE_PATH", str(Path(DB_PATH).expanduser().parent / "rifas_restore_pending.sqlite3")))
+MAINTENANCE_ACTIVE = False
+RESTORE_APPLIED_ON_STARTUP = False
+_MAINTENANCE_WRITE_ALLOWED = contextvars.ContextVar("maintenance_write_allowed", default=False)
 FLORIDA_PICK3_PDF = "https://files.floridalottery.com/exptkt/p3.pdf"
 FLORIDA_PICK3_ANDROID_URL = "https://play.google.com/store/apps/details?id=com.flalottery.FLALOTTERY"
 FLORIDA_PICK3_IOS_URL = "https://apps.apple.com/us/app/florida-lottery/id476160599"
@@ -128,6 +136,20 @@ def db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    def _maintenance_authorizer(action, arg1, arg2, database_name, trigger_name):
+        if MAINTENANCE_ACTIVE and not _MAINTENANCE_WRITE_ALLOWED.get():
+            blocked = {
+                sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+                sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_TABLE,
+                sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_CREATE_VIEW,
+                sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_DROP_TABLE,
+                sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_VIEW,
+                sqlite3.SQLITE_ALTER_TABLE
+            }
+            if action in blocked:
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    conn.set_authorizer(_maintenance_authorizer)
     try:
         yield conn
         conn.commit()
@@ -268,6 +290,14 @@ def init_db():
             action TEXT NOT NULL,
             details TEXT NOT NULL,
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_activity (
+            user_id INTEGER PRIMARY KEY,
+            first_name TEXT DEFAULT '',
+            username TEXT DEFAULT '',
+            last_action TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            pending_label TEXT DEFAULT ''
         );
         """)
         # Migración: registra si cada usuario conocido sigue en el canal.
@@ -1043,6 +1073,8 @@ def admin_keyboard():
             [KeyboardButton("👥 Historial"), KeyboardButton("🔑 Gestionar llaves PIX")],
             [KeyboardButton("🔒 Bloquear jugadas"), KeyboardButton("🔓 Desbloquear jugadas")],
             [KeyboardButton("💾 Crear respaldo"), KeyboardButton("♻️ Restaurar respaldo")],
+            [KeyboardButton("🔎 Consultar actividad")],
+            [KeyboardButton("🛠️ Poner mantenimiento"), KeyboardButton("🟢 Restablecer servicio")],
             [KeyboardButton("🔄 Resetear lista"), KeyboardButton("🗑️ Borrar lista")],
         ],
         resize_keyboard=True,
@@ -2017,9 +2049,18 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     elif action == "restore":
         context.user_data["awaiting_restore"] = True
         await msg.reply_text(
-            "Envía aquí el archivo de respaldo *.json*. El sistema lo validará y te pedirá confirmación.",
-            parse_mode="Markdown", reply_markup=admin_keyboard()
+            "Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo en el próximo reinicio de Render.",
+            reply_markup=admin_keyboard()
         )
+    elif action == "activity":
+        await msg.reply_text(build_activity_report(), parse_mode="HTML", reply_markup=admin_keyboard())
+    elif action == "maintenance":
+        report = build_activity_report()
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Confirmar mantenimiento y respaldo", callback_data="maintenance:confirm"), InlineKeyboardButton("Cancelar", callback_data="maintenance:cancel")]])
+        await msg.reply_text("<b>ANTES DE ENTRAR EN MANTENIMIENTO</b>\n\n" + report + "\n\nAl confirmar se bloquearán las escrituras, se avisará a los participantes, canal y grupo, y se generará el respaldo SQLite completo.", parse_mode="HTML", reply_markup=keyboard)
+    elif action == "service":
+        context.user_data["awaiting_restore"] = True
+        await msg.reply_text("🟢 Para restablecer el servicio, envía el archivo SQLite (.sqlite3 o .db). Lo validaré, crearé una copia de protección y pediré confirmación antes de prepararlo para el reinicio de Render.", reply_markup=admin_keyboard())
     elif action == "history":
         with db() as con:
             rows = con.execute("SELECT id,name,status FROM raffles ORDER BY id ASC").fetchall()
@@ -2032,6 +2073,7 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await record_user_activity(update, "mensaje recibido")
     msg = update.effective_message
     if not msg or not msg.text or msg.text.startswith("/"):
         return
@@ -2050,6 +2092,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             menu_action = "prizes"
         elif normalized_menu_text.endswith("resultados y ganadores"):
             menu_action = "history"
+
+    if MAINTENANCE_ACTIVE and not is_admin(update.effective_user.id) and not menu_action:
+        await msg.reply_text("🛠️ BRASCUBA SORTEO está temporalmente en mantenimiento. Puedes consultar tus jugadas, premios y resultados; las nuevas operaciones estarán disponibles cuando se restablezca el servicio.")
+        return
 
     # Si el administrador abandona el registro PIX y pulsa otra opción del panel,
     # cancelar primero el modo de captura para que el texto no se interprete como llave.
@@ -2685,8 +2731,14 @@ async def send_number_request_from_picker(q, context, raffle_id, numbers):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    await record_user_activity(update, f"callback {q.data[:80] if q else 'sin datos'}")
     data = q.data or ""
     uid = q.from_user.id
+    if MAINTENANCE_ACTIVE and not is_admin(uid):
+        read_only_prefixes = ("userstats:", "userlists:", "userraffleinfo:", "publicresults")
+        if not data.startswith(read_only_prefixes):
+            await q.answer("🛠️ El bot está en mantenimiento. Las operaciones se habilitarán al restablecer el servicio.", show_alert=True)
+            return
 
     if data.startswith("pickback:"):
         try:
@@ -3830,7 +3882,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_backup(update, context)
         elif action == "restore":
             context.user_data["awaiting_restore"] = True
-            await q.message.reply_text("Envía aquí el archivo de respaldo *.json*. El sistema lo validará y te pedirá confirmación.", parse_mode="Markdown", reply_markup=admin_back_keyboard())
+            await q.message.reply_text("Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo en el próximo reinicio de Render.", reply_markup=admin_back_keyboard())
+        elif action == "activity":
+            await q.message.reply_text(build_activity_report(), parse_mode="HTML", reply_markup=admin_back_keyboard())
+        elif action == "maintenance":
+            report = build_activity_report()
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Confirmar mantenimiento y respaldo", callback_data="maintenance:confirm"), InlineKeyboardButton("Cancelar", callback_data="maintenance:cancel")]])
+            await q.message.reply_text("<b>ANTES DE ENTRAR EN MANTENIMIENTO</b>\n\n" + report + "\n\nAl confirmar se bloquearán las escrituras, se enviarán los avisos y se creará el respaldo SQLite completo.", parse_mode="HTML", reply_markup=keyboard)
+        elif action == "service":
+            context.user_data["awaiting_restore"] = True
+            await q.message.reply_text("🟢 Para restablecer el servicio, envía el archivo SQLite (.sqlite3 o .db). Lo validaré, crearé una copia de protección y pediré confirmación antes de prepararlo para el reinicio de Render.", reply_markup=admin_back_keyboard())
         elif action == "history":
             with db() as con:
                 rows = con.execute("SELECT id,name,status FROM raffles ORDER BY id ASC").fetchall()
@@ -4099,27 +4160,33 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def send_backup(update, context):
-    """Envía las exportaciones sin alterar el estado de bloqueo de ninguna lista."""
+    """Envía el mismo respaldo maestro SQLite que usa el proceso automático."""
     global BACKUP_IN_PROGRESS
     if update.effective_chat.type != "private":
-        if update.callback_query:
-            await update.callback_query.answer("Abre el panel en privado para crear la copia.", show_alert=True)
-        else:
-            await update.effective_message.reply_text("Abre el panel en privado para crear la copia.")
+        target = update.callback_query.message if update.callback_query else update.effective_message
+        await target.reply_text("Abre el panel en privado para crear la copia completa.")
         return
-
-    # La marca se activa antes del primer await para cubrir también las consultas
-    # automáticas del contador que puedan coincidir con la generación de archivos.
     BACKUP_IN_PROGRESS += 1
     try:
-        await send_excel(update, context)
-        await send_json(update, context)
+        backup_path = create_database_backup()
+        with backup_path.open("rb") as fh:
+            await context.bot.send_document(
+                chat_id=update.effective_chat.id,
+                document=InputFile(fh, filename=backup_path.name),
+                caption=("💾 RESPALDO COMPLETO SQLITE\n\n"
+                         f"Archivo maestro: {backup_path.name}\n"
+                         "Contiene una copia íntegra de todas las tablas y registros de la base de datos en el momento de la captura.")
+            )
+    except Exception as exc:
+        log.exception("No se pudo crear/enviar el respaldo manual")
+        target = update.callback_query.message if update.callback_query else update.effective_message
+        await target.reply_text(f"❌ No se pudo crear el respaldo: {type(exc).__name__}: {exc}")
     finally:
         BACKUP_IN_PROGRESS = max(0, BACKUP_IN_PROGRESS - 1)
 
 
 def create_database_backup():
-    """Crea una copia SQLite consistente en la carpeta de respaldos del servidor."""
+    """Snapshot SQLite completo y consistente mediante Connection.backup()."""
     try:
         tz = ZoneInfo(BACKUP_TIMEZONE)
     except Exception:
@@ -4127,15 +4194,25 @@ def create_database_backup():
     now_local = datetime.now(tz)
     backup_dir = Path(BACKUP_DIR).expanduser()
     backup_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"Respado Rifa_ {now_local.strftime('%d-%m-%y')}.sqlite3"
+    filename = f"rifas_backup_{now_local.strftime('%Y%m%d_%H%M%S_%z')}.sqlite3"
     backup_path = backup_dir / filename
-    source_path = Path(DB_PATH).expanduser()
-    source = sqlite3.connect(str(source_path), timeout=30)
-    destination = sqlite3.connect(str(backup_path), timeout=30)
+    source = sqlite3.connect(str(Path(DB_PATH).expanduser()), timeout=60)
+    destination = sqlite3.connect(str(backup_path), timeout=60)
     try:
-        source.backup(destination)
+        source.backup(destination, pages=256, sleep=0.05)
         destination.commit()
-    finally:
+        check = destination.execute("PRAGMA integrity_check").fetchone()[0]
+        if check != "ok":
+            raise sqlite3.DatabaseError(f"integrity_check del respaldo: {check}")
+    except Exception:
+        destination.close()
+        source.close()
+        try:
+            backup_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    else:
         destination.close()
         source.close()
     return backup_path
@@ -4165,7 +4242,7 @@ async def daily_database_backup(app: Application):
                     caption=(
                         "💾 COPIA DE SEGURIDAD AUTOMÁTICA\n\n"
                         f"Fecha: {datetime.now(tz).strftime('%d-%m-%y')}\n"
-                        "La base de datos SQLite completa también quedó guardada en la carpeta de respaldos del servidor."
+                        "Es el mismo formato SQLite completo usado por los respaldos manuales y de mantenimiento; quedó guardado en el servidor."
                     )
                 )
             log.info("Copia de seguridad diaria creada y enviada: %s", backup_path)
@@ -4489,30 +4566,51 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private" or not is_admin(update.effective_user.id) or not context.user_data.get("awaiting_restore"):
         return
     doc = update.effective_message.document
-    if not doc or not doc.file_name.lower().endswith(".json"):
-        await update.effective_message.reply_text("Envía un archivo .json generado por este bot.")
+    filename = (doc.file_name or "").lower() if doc else ""
+    if not doc or not (filename.endswith(".sqlite3") or filename.endswith(".sqlite") or filename.endswith(".db")):
+        await update.effective_message.reply_text("Envía un respaldo SQLite válido (.sqlite3, .sqlite o .db). No se aceptan JSON como respaldo maestro.")
         return
-    tg_file = await context.bot.get_file(doc.file_id)
-    raw = await tg_file.download_as_bytearray()
+    if doc.file_size and doc.file_size > 100 * 1024 * 1024:
+        await update.effective_message.reply_text("El archivo supera el límite de 100 MB permitido para esta restauración.")
+        return
+    tmp_path = Path(str(PENDING_RESTORE_PATH) + ".upload")
     try:
-        payload = json.loads(raw.decode("utf-8"))
-        if payload.get("format") != "telegram_raffle_backup_v1":
-            raise ValueError("Formato de respaldo no reconocido.")
-        required = {"raffles", "numbers", "requests", "purchases", "winners", "lottery_results", "audit_log"}
-        if not required.issubset(payload.get("data", {})):
-            raise ValueError("Faltan tablas obligatorias.")
-        context.user_data["restore_payload"] = payload
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("⚠️ Confirmar restauración", callback_data="restore:confirm"),
-            InlineKeyboardButton("Cancelar", callback_data="restore:cancel")
-        ]])
+        tg_file = await context.bot.get_file(doc.file_id)
+        await tg_file.download_to_drive(custom_path=str(tmp_path))
+        test = sqlite3.connect(f"file:{tmp_path}?mode=ro", uri=True, timeout=30)
+        try:
+            integrity = test.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise ValueError(f"SQLite integrity_check falló: {integrity}")
+            tables = {r[0] for r in test.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            required = {"raffles", "numbers", "requests", "purchases", "winners", "bot_users", "bot_settings"}
+            missing = required - tables
+            if missing:
+                raise ValueError("Faltan tablas esenciales: " + ", ".join(sorted(missing)))
+            db_version = test.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            test.close()
+        context.user_data["restore_candidate"] = str(tmp_path)
+        context.user_data["restore_filename"] = doc.file_name
+        context.user_data["restore_uploaded_at"] = iso_now()
+        timestamp_match = re.search(r"(20\d{6})_(\d{6})", doc.file_name)
+        backup_timestamp = (f"{timestamp_match.group(1)[6:8]}/{timestamp_match.group(1)[4:6]}/{timestamp_match.group(1)[:4]} "
+                            f"{timestamp_match.group(2)[:2]}:{timestamp_match.group(2)[2:4]}:{timestamp_match.group(2)[4:6]}"
+                            if timestamp_match else "No identificada en el nombre del archivo")
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Confirmar restauración", callback_data="restore:confirm"), InlineKeyboardButton("Cancelar", callback_data="restore:cancel")]])
         await update.effective_message.reply_text(
-            "Archivo válido. La restauración sustituirá los datos actuales. "
-            "Se recomienda guardar primero una copia JSON. ¿Continuar?",
-            reply_markup=keyboard
+            "<b>RESPALDO SQLITE VALIDADO</b>\n\n"
+            f"Archivo: <code>{html.escape(doc.file_name)}</code>\n"
+            f"Fecha/hora del respaldo (según nombre): <b>{html.escape(backup_timestamp)}</b>\n"
+            f"PRAGMA integrity_check: <b>{html.escape(integrity)}</b>\n"
+            f"Versión SQLite user_version: <b>{db_version}</b>\n\n"
+            "Al confirmar se guardará una copia de protección y el archivo quedará preparado. Para evitar reemplazar la base mientras el bot la usa, la aplicación final se hará durante el próximo reinicio del servicio Render. Los movimientos posteriores a la fecha de este respaldo se perderán.",
+            parse_mode="HTML", reply_markup=keyboard
         )
-    except Exception as e:
-        await update.effective_message.reply_text(f"Archivo inválido: {e}")
+    except Exception as exc:
+        log.exception("Archivo SQLite de restauración inválido")
+        tmp_path.unlink(missing_ok=True)
+        await update.effective_message.reply_text(f"❌ Archivo rechazado: {type(exc).__name__}: {exc}")
 
 
 async def restore_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4521,48 +4619,46 @@ async def restore_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("No autorizado.", show_alert=True)
         return
     if q.data == "restore:cancel":
-        context.user_data.pop("restore_payload", None)
+        candidate = context.user_data.pop("restore_candidate", None)
+        if candidate:
+            Path(candidate).unlink(missing_ok=True)
         context.user_data.pop("awaiting_restore", None)
-        await q.edit_message_text("Restauración cancelada.")
+        await q.edit_message_text("Restauración cancelada. La base activa no fue modificada.")
         return
-    payload = context.user_data.get("restore_payload")
-    if not payload:
-        await q.edit_message_text("No hay archivo validado.")
+    candidate = context.user_data.get("restore_candidate")
+    if not candidate or not Path(candidate).is_file():
+        await q.edit_message_text("No hay un archivo SQLite validado para restaurar.")
         return
-    # Validar integridad relacional antes de reemplazar la base actual.
-    data = payload["data"]
     try:
-        with db() as con:
-            con.execute("BEGIN IMMEDIATE")
-            # Se reemplazan los datos persistentes. Las reservas y referencias a mensajes
-            # temporales se limpian porque pueden dejar de existir tras un reinicio.
-            delete_order = [
-                "number_reservations", "number_picker_messages", "raffle_progress_messages",
-                "winners", "purchases", "requests", "numbers", "lottery_results",
-                "audit_log", "raffles", "bot_users", "pix_keys", "bot_settings"
-            ]
-            for table in delete_order:
-                if table in {"bot_users", "pix_keys", "bot_settings"} and table not in data:
-                    continue  # Compatibilidad con copias JSON antiguas.
-                con.execute(f"DELETE FROM {table}")
-            insert_order = [
-                "bot_settings", "pix_keys", "bot_users", "raffles", "numbers",
-                "requests", "purchases", "winners", "lottery_results", "audit_log"
-            ]
-            for table in insert_order:
-                rows = data.get(table, [])
-                if rows:
-                    cols = list(rows[0].keys())
-                    sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})"
-                    con.executemany(sql, [[r.get(c) for c in cols] for r in rows])
-        audit("restore", "Restauración JSON")
-        await q.edit_message_text("✅ Base de datos restaurada correctamente.")
-    except Exception:
-        log.exception("Error restaurando")
-        await q.edit_message_text("❌ Falló la restauración. La transacción se revirtió si no llegó a completarse.")
-    finally:
-        context.user_data.pop("restore_payload", None)
+        # Copia de protección de la base actual antes de preparar la sustitución.
+        protection = create_database_backup()
+        staged = Path(PENDING_RESTORE_PATH)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidate, staged)
+        marker = Path(str(PENDING_RESTORE_PATH) + ".ready")
+        marker.write_text(json.dumps({"created_at": iso_now(), "source_filename": context.user_data.get("restore_filename", "backup.sqlite3"), "protection_backup": str(protection)}, ensure_ascii=False), encoding="utf-8")
+        # El modo mantenimiento se activa en la base actual y bloquea cualquier escritura.
+        global MAINTENANCE_ACTIVE
+        token = _MAINTENANCE_WRITE_ALLOWED.set(True)
+        try:
+            with db() as con:
+                con.execute("INSERT INTO bot_settings(setting_key,setting_value) VALUES('maintenance_mode','1') ON CONFLICT(setting_key) DO UPDATE SET setting_value='1'")
+        finally:
+            _MAINTENANCE_WRITE_ALLOWED.reset(token)
+        MAINTENANCE_ACTIVE = True
+        await q.edit_message_text(
+            "✅ <b>RESTAURACIÓN PREPARADA</b>\n\n"
+            f"Copia de protección creada: <code>{html.escape(protection.name)}</code>\n"
+            "El respaldo nuevo quedó validado y guardado en Render. El bot permanece en mantenimiento.\n\n"
+            "<b>Último paso obligatorio:</b> reinicia el servicio desde el panel de Render. Al arrancar, el programa aplicará el SQLite preparado, verificará su integridad y solo entonces anunciará que el servicio está operativo.",
+            parse_mode="HTML"
+        )
+        context.user_data.pop("restore_candidate", None)
         context.user_data.pop("awaiting_restore", None)
+        Path(candidate).unlink(missing_ok=True)
+    except Exception as exc:
+        log.exception("No se pudo preparar la restauración SQLite")
+        await q.edit_message_text(f"❌ No se pudo preparar la restauración: {type(exc).__name__}: {exc}. El bot permanece en mantenimiento si ya se había activado.")
 
 
 async def expire_reservations(app):
@@ -4642,6 +4738,20 @@ def db_raffles_for_draw():
 
 
 async def post_init(app: Application):
+    global MAINTENANCE_ACTIVE, RESTORE_APPLIED_ON_STARTUP
+    if RESTORE_APPLIED_ON_STARTUP:
+        token = _maintenance_write_scope()
+        try:
+            with db() as con:
+                con.execute("INSERT INTO bot_settings(setting_key,setting_value) VALUES('maintenance_mode','0') ON CONFLICT(setting_key) DO UPDATE SET setting_value='0'")
+        finally:
+            _MAINTENANCE_WRITE_ALLOWED.reset(token)
+        MAINTENANCE_ACTIVE = False
+        try:
+            await send_status_announcement(app, operational=True)
+        except Exception:
+            log.exception("La DB se restauró, pero falló el anuncio de servicio operativo")
+        RESTORE_APPLIED_ON_STARTUP = False
     asyncio.create_task(expire_reservations(app))
     asyncio.create_task(pick3_monitor(app))
     asyncio.create_task(daily_database_backup(app))
@@ -4868,9 +4978,200 @@ ADMIN_MENU_ACTIONS = {
     "👥 Usuarios Registrados": "users",
     "🔒 Bloquear jugadas": "block",
     "🔓 Desbloquear jugadas": "unblock",
+    "🔎 Consultar actividad": "activity",
+    "🛠️ Poner mantenimiento": "maintenance",
+    "🟢 Restablecer servicio": "service",
     "🚫 Bloquear usuario": "block_user",
     "✅ Desbloquear usuario": "unblock_user",
 }
+
+def _maintenance_write_scope():
+    """Contexto interno para modificar el estado de mantenimiento pese al bloqueo."""
+    return _MAINTENANCE_WRITE_ALLOWED.set(True)
+
+
+def maintenance_is_active():
+    global MAINTENANCE_ACTIVE
+    try:
+        with db() as con:
+            row = con.execute("SELECT setting_value FROM bot_settings WHERE setting_key='maintenance_mode'").fetchone()
+        MAINTENANCE_ACTIVE = bool(row and str(row[0]) == "1")
+    except Exception:
+        log.exception("No se pudo consultar el estado de mantenimiento")
+    return MAINTENANCE_ACTIVE
+
+
+def build_activity_report():
+    """Consulta estados que el bot puede observar; no afirma conocer acciones externas."""
+    now = now_utc()
+    lines = ["<b>🔎 CONSULTA DE ACTIVIDAD</b>"]
+    with db() as con:
+        reservations = con.execute(
+            "SELECT nr.user_id,nr.name,nr.username,nr.raffle_id,r.name raffle_name,COUNT(*) qty,MIN(nr.expires_at) expires_at "
+            "FROM number_reservations nr LEFT JOIN raffles r ON r.id=nr.raffle_id GROUP BY nr.user_id,nr.raffle_id ORDER BY MIN(nr.expires_at)"
+        ).fetchall()
+        pending = con.execute(
+            "SELECT q.user_id,q.name,q.username,q.id,q.status,q.created_at,r.name raffle_name,q.numbers_json "
+            "FROM requests q LEFT JOIN raffles r ON r.id=q.raffle_id "
+            "WHERE q.status NOT IN ('approved','rejected','cancelled','expired','completed') ORDER BY q.created_at DESC"
+        ).fetchall()
+        recent = con.execute(
+            "SELECT user_id,first_name,username,last_action,last_seen FROM user_activity ORDER BY last_seen DESC LIMIT 20"
+        ).fetchall()
+    if reservations or pending:
+        lines.append("\n<b>Operaciones pendientes:</b>")
+        for r in reservations:
+            lines.append(f"⏳ {html.escape(r['name'] or r['username'] or str(r['user_id']))} (ID <code>{r['user_id']}</code>) · {html.escape(r['raffle_name'] or 'Lista')} · {r['qty']} número(s) reservados")
+        for r in pending:
+            lines.append(f"💳 {html.escape(r['name'] or r['username'] or str(r['user_id']))} (ID <code>{r['user_id']}</code>) · {html.escape(r['raffle_name'] or 'Lista')} · estado: <b>{html.escape(r['status'])}</b>")
+    else:
+        lines.append("\n✅ No hay reservas ni solicitudes de pago pendientes registradas en este momento.")
+    lines.append("\n<b>Actividad reciente registrada por el bot:</b>")
+    if recent:
+        for r in recent:
+            label = r['first_name'] or r['username'] or str(r['user_id'])
+            lines.append(f"• {html.escape(label)} (ID <code>{r['user_id']}</code>) · {html.escape(r['last_action'])} · {html.escape(str(r['last_seen'])[:19].replace('T',' '))}")
+    else:
+        lines.append("Sin actividad reciente registrada todavía.")
+    lines.append("\n<i>El bot solo detecta reservas, solicitudes y acciones registradas en Telegram; no puede saber si una persona está leyendo la pantalla o realizando una transferencia dentro de su banco.</i>")
+    return "\n".join(lines)
+
+
+async def record_user_activity(update, action):
+    user = getattr(update, "effective_user", None)
+    if not user:
+        return
+    try:
+        with db() as con:
+            con.execute(
+                "INSERT INTO user_activity(user_id,first_name,username,last_action,last_seen,pending_label) VALUES(?,?,?,?,?, '') "
+                "ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name,username=excluded.username,last_action=excluded.last_action,last_seen=excluded.last_seen",
+                (int(user.id), user.first_name or "", user.username or "", str(action)[:120], iso_now())
+            )
+    except sqlite3.OperationalError as exc:
+        if "not authorized" not in str(exc).lower():
+            log.debug("No se pudo registrar actividad del usuario %s: %s", user.id, exc)
+
+
+async def send_status_announcement(app, operational=False):
+    image_path = Path(OPERATIONAL_IMAGE if operational else MAINTENANCE_IMAGE)
+    caption = ("🟢 <b>BRASCUBA SORTEO · SERVICIO RESTABLECIDO</b>\n\n"
+               "¡Gracias por su paciencia! El servicio ya está restablecido. Pueden volver a realizar sus jugadas con total normalidad. ¡Mucha suerte a todos!"
+               if operational else
+               "🛠️ <b>BRASCUBA SORTEO · MANTENIMIENTO</b>\n\n"
+               "Disculpen las molestias ocasionadas. Estamos realizando trabajos de mantenimiento y pronto estaremos nuevamente operativos. ¡Gracias por su comprensión!")
+    if not image_path.is_file():
+        raise FileNotFoundError(f"No se encontró la imagen de aviso: {image_path}")
+    with db() as con:
+        user_ids = [int(r[0]) for r in con.execute("SELECT user_id FROM bot_users ORDER BY user_id").fetchall()]
+    sent = failed = 0
+    for uid in user_ids:
+        try:
+            with image_path.open("rb") as fh:
+                await app.bot.send_photo(chat_id=uid, photo=fh, caption=caption, parse_mode="HTML")
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            log.info("Aviso no entregado al usuario %s: %s", uid, exc)
+        await asyncio.sleep(0.04)
+    for target in (CHANNEL_CHAT_ID, COMMUNITY_GROUP_ID):
+        if not target:
+            continue
+        try:
+            with image_path.open("rb") as fh:
+                await app.bot.send_photo(chat_id=target, photo=fh, caption=caption, parse_mode="HTML")
+        except Exception:
+            log.exception("No se pudo enviar el aviso al destino público %s", target)
+    return sent, failed
+
+
+async def maintenance_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id) or q.message.chat.type != "private":
+        await q.answer("No autorizado", show_alert=True)
+        return
+    if q.data == "maintenance:cancel":
+        await q.answer("Cancelado")
+        await q.edit_message_text("Entrada en mantenimiento cancelada. El servicio sigue funcionando.")
+        return
+    await q.answer()
+    global MAINTENANCE_ACTIVE, BACKUP_IN_PROGRESS
+    token = _maintenance_write_scope()
+    try:
+        with db() as con:
+            con.execute("INSERT INTO bot_settings(setting_key,setting_value) VALUES('maintenance_mode','1') ON CONFLICT(setting_key) DO UPDATE SET setting_value='1'")
+            con.execute("INSERT INTO audit_log(admin_id,action,details,created_at) VALUES(?,?,?,?)", (q.from_user.id,"maintenance_on","Mantenimiento activado",iso_now()))
+    finally:
+        _MAINTENANCE_WRITE_ALLOWED.reset(token)
+    MAINTENANCE_ACTIVE = True
+    await q.edit_message_text("🛠️ Mantenimiento activado. Bloqueando nuevas escrituras y enviando avisos...")
+    try:
+        sent, failed = await send_status_announcement(context.application, operational=False)
+        await asyncio.sleep(1.0)
+        BACKUP_IN_PROGRESS += 1
+        try:
+            backup_path = create_database_backup()
+        finally:
+            BACKUP_IN_PROGRESS = max(0, BACKUP_IN_PROGRESS - 1)
+        with backup_path.open("rb") as fh:
+            await context.bot.send_document(chat_id=ADMIN_ID, document=InputFile(fh, filename=backup_path.name), caption="💾 RESPALDO DE MANTENIMIENTO · SQLite completo e idéntico en contenido al respaldo manual y al automático.")
+        await context.bot.send_message(chat_id=ADMIN_ID, text=f"Avisos privados enviados: {sent}. Fallidos: {failed}.\nRespaldo completo creado: {backup_path.name}\nEl bot permanece en mantenimiento hasta una restauración validada y reinicio del servicio.")
+    except Exception:
+        log.exception("Error durante aviso/respaldo de mantenimiento; el modo mantenimiento permanece activo")
+        await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Hubo un error al enviar avisos o crear el respaldo. El bot permanece en mantenimiento; revisa los registros antes de continuar.")
+
+
+def apply_pending_restore_before_startup():
+    """Aplica un SQLite staged antes de abrir conexiones normales; requiere reinicio Render."""
+    global RESTORE_APPLIED_ON_STARTUP
+    staged = Path(PENDING_RESTORE_PATH)
+    marker = Path(str(PENDING_RESTORE_PATH) + ".ready")
+    if not staged.is_file() or not marker.is_file():
+        return
+    protection = None
+    try:
+        metadata = json.loads(marker.read_text(encoding="utf-8"))
+        current = Path(DB_PATH).expanduser()
+        current.parent.mkdir(parents=True, exist_ok=True)
+        if current.is_file() and current.stat().st_size:
+            protection = Path(BACKUP_DIR).expanduser() / f"rifas_pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3"
+            protection.parent.mkdir(parents=True, exist_ok=True)
+            src = sqlite3.connect(str(current), timeout=60)
+            dst = sqlite3.connect(str(protection), timeout=60)
+            try:
+                src.backup(dst)
+                dst.commit()
+            finally:
+                dst.close(); src.close()
+        # Mantiene bloqueadas las operaciones durante el arranque posterior a la restauración.
+        staged_conn = sqlite3.connect(str(staged), timeout=30)
+        try:
+            staged_conn.execute("INSERT INTO bot_settings(setting_key,setting_value) VALUES('maintenance_mode','1') ON CONFLICT(setting_key) DO UPDATE SET setting_value='1'")
+            staged_conn.commit()
+            if staged_conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("El respaldo preparado no superó integrity_check")
+        finally:
+            staged_conn.close()
+        for suffix in ("-wal", "-shm"):
+            Path(str(current) + suffix).unlink(missing_ok=True)
+        replacement = Path(str(current) + ".incoming")
+        shutil.copy2(staged, replacement)
+        os.replace(replacement, current)
+        check = sqlite3.connect(f"file:{current}?mode=ro", uri=True, timeout=30)
+        try:
+            if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("La base instalada no superó integrity_check")
+        finally:
+            check.close()
+        staged.unlink(missing_ok=True); marker.unlink(missing_ok=True)
+        RESTORE_APPLIED_ON_STARTUP = True
+        log.warning("Respaldo SQLite restaurado al iniciar. Protección previa: %s. Origen: %s", protection, metadata.get("source_filename"))
+    except Exception:
+        log.exception("Falló la restauración durante el arranque; se intenta conservar/restaurar la copia de protección")
+        if protection and protection.is_file():
+            shutil.copy2(protection, DB_PATH)
+        raise
+
 
 def channel_join_keyboard():
     return InlineKeyboardMarkup([
@@ -4930,8 +5231,10 @@ async def start_web_server():
 async def main():
     if not BOT_TOKEN or not ADMIN_ID:
         raise RuntimeError("Configura TELEGRAM_TOKEN y ADMIN_TELEGRAM_ID en las variables de entorno.")
+    apply_pending_restore_before_startup()
     migrate_legacy_database_if_needed()
     init_db()
+    maintenance_is_active()
     resolved_db_path = Path(DB_PATH).expanduser().resolve()
     log.info("Base SQLite activa: %s", resolved_db_path)
     if _IS_RENDER and not str(resolved_db_path).startswith("/var/data/"):
@@ -4982,6 +5285,7 @@ async def main():
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_members))
     app.add_handler(ChatMemberHandler(welcome_channel_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(restore_callback, pattern=r"^restore:"))
+    app.add_handler(CallbackQueryHandler(maintenance_callback, pattern=r"^maintenance:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, prize_receipt_photo_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
