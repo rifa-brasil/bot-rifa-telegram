@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 67
+Bot de rifas Telegram - versión 68
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -47,6 +47,9 @@ logging.basicConfig(
 log = logging.getLogger("rifas")
 
 BOT_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+# Credenciales para reiniciar este servicio desde el panel de Telegram.
+RENDER_API_KEY = os.getenv("RENDER_API_KEY", "").strip()
+RENDER_TARGET_SERVICE_ID = os.getenv("RENDER_TARGET_SERVICE_ID", os.getenv("RENDER_SERVICE_ID", "")).strip()
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
 DEFAULT_GROUP_ID = int(os.getenv("GROUP_CHAT_ID", "0"))
 CHANNEL_CHAT_ID = int(os.getenv("CHANNEL_CHAT_ID", "0"))  # ID numérico del canal
@@ -1134,6 +1137,7 @@ def admin_keyboard():
             [KeyboardButton("🔒 Bloquear jugadas"), KeyboardButton("🔓 Desbloquear jugadas")],
             [KeyboardButton("💾 Crear respaldo"), KeyboardButton("♻️ Restaurar respaldo")],
             [KeyboardButton("🛠️ Poner mantenimiento"), KeyboardButton("🟢 Restablecer servicio")],
+            [KeyboardButton("🔄 Reiniciar Render")],
             [KeyboardButton("🔄 Resetear lista"), KeyboardButton("🗑️ Borrar lista")],
         ],
         resize_keyboard=True,
@@ -2143,7 +2147,7 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     elif action == "restore":
         context.user_data["awaiting_restore"] = True
         await msg.reply_text(
-            "Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo en el próximo reinicio de Render.",
+            "Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo cuando reinicies Render desde el propio bot.",
             reply_markup=admin_keyboard()
         )
     elif action == "activity":
@@ -2155,6 +2159,18 @@ async def admin_menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     elif action == "service":
         context.user_data["awaiting_restore"] = True
         await msg.reply_text("🟢 Para restablecer el servicio, envía el archivo SQLite (.sqlite3 o .db). Lo validaré, crearé una copia de protección y pediré confirmación antes de prepararlo para el reinicio de Render.", reply_markup=admin_keyboard())
+    elif action == "restart_render":
+        await msg.reply_text(
+            "⚠️ <b>REINICIAR SERVICIO DE RENDER</b>\n\n"
+            "El bot dejará de responder brevemente mientras Render reinicia el servicio. "
+            "Si hay una restauración preparada, se aplicará automáticamente durante el arranque.\n\n"
+            "¿Quieres continuar?",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔄 Sí, reiniciar Render", callback_data="render:restart:confirm"),
+                InlineKeyboardButton("Cancelar", callback_data="render:restart:cancel")
+            ]])
+        )
     elif action == "history":
         with db() as con:
             rows = con.execute("SELECT id,name,status FROM raffles ORDER BY id ASC").fetchall()
@@ -4103,7 +4119,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_backup(update, context)
         elif action == "restore":
             context.user_data["awaiting_restore"] = True
-            await q.message.reply_text("Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo en el próximo reinicio de Render.", reply_markup=admin_back_keyboard())
+            await q.message.reply_text("Envía el archivo de respaldo SQLite (.sqlite3 o .db). Se validará y se preparará para aplicarlo cuando reinicies Render desde el propio bot.", reply_markup=admin_back_keyboard())
         elif action == "activity":
             await q.message.reply_text("👀 El seguimiento de actividad funciona automáticamente.", reply_markup=admin_keyboard())
         elif action == "maintenance":
@@ -4870,9 +4886,10 @@ async def restore_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             "✅ <b>RESTAURACIÓN PREPARADA</b>\n\n"
             f"Copia de protección creada: <code>{html.escape(protection.name)}</code>\n"
-            "El respaldo nuevo quedó validado y guardado en Render. El bot permanece en mantenimiento.\n\n"
-            "<b>Último paso obligatorio:</b> reinicia el servicio desde el panel de Render. Al arrancar, el programa aplicará el SQLite preparado, verificará su integridad y solo entonces anunciará que el servicio está operativo.",
-            parse_mode="HTML"
+            "El respaldo nuevo quedó validado y guardado en el disco persistente de Render. El bot permanece en mantenimiento.\n\n"
+            "Pulsa el botón siguiente para reiniciar Render desde Telegram. Al arrancar, el programa aplicará el SQLite preparado, verificará su integridad y solo entonces anunciará que el servicio está operativo.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Reiniciar Render ahora", callback_data="render:restart:confirm")]])
         )
         context.user_data.pop("restore_candidate", None)
         context.user_data.pop("awaiting_restore", None)
@@ -5201,6 +5218,7 @@ ADMIN_MENU_ACTIONS = {
     "🔓 Desbloquear jugadas": "unblock",
     "🛠️ Poner mantenimiento": "maintenance",
     "🟢 Restablecer servicio": "service",
+    "🔄 Reiniciar Render": "restart_render",
     "🚫 Bloquear usuario": "block_user",
     "✅ Desbloquear usuario": "unblock_user",
 }
@@ -5384,11 +5402,6 @@ async def live_activity_refresh_loop(bot):
 
 async def send_status_announcement(app, operational=False):
     image_path = Path(OPERATIONAL_IMAGE if operational else MAINTENANCE_IMAGE)
-    caption = ("🟢 <b>BRASCUBA SORTEO · SERVICIO RESTABLECIDO</b>\n\n"
-               "¡Gracias por su paciencia! El servicio ya está restablecido. Pueden volver a realizar sus jugadas con total normalidad. ¡Mucha suerte a todos!"
-               if operational else
-               "🛠️ <b>BRASCUBA SORTEO · MANTENIMIENTO</b>\n\n"
-               "Disculpen las molestias ocasionadas. Estamos realizando trabajos de mantenimiento y pronto estaremos nuevamente operativos. ¡Gracias por su comprensión!")
     if not image_path.is_file():
         raise FileNotFoundError(f"No se encontró la imagen de aviso: {image_path}")
     with db() as con:
@@ -5397,7 +5410,7 @@ async def send_status_announcement(app, operational=False):
     for uid in user_ids:
         try:
             with image_path.open("rb") as fh:
-                await app.bot.send_photo(chat_id=uid, photo=fh, caption=caption, parse_mode="HTML")
+                await app.bot.send_photo(chat_id=uid, photo=fh)
             sent += 1
         except Exception as exc:
             failed += 1
@@ -5408,10 +5421,62 @@ async def send_status_announcement(app, operational=False):
             continue
         try:
             with image_path.open("rb") as fh:
-                await app.bot.send_photo(chat_id=target, photo=fh, caption=caption, parse_mode="HTML")
+                await app.bot.send_photo(chat_id=target, photo=fh)
         except Exception:
             log.exception("No se pudo enviar el aviso al destino público %s", target)
     return sent, failed
+
+
+async def render_restart_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reinicia únicamente el servicio configurado, usando la API oficial de Render."""
+    q = update.callback_query
+    if not q or not is_admin(q.from_user.id) or q.message.chat.type != "private":
+        if q:
+            await q.answer("No autorizado.", show_alert=True)
+        return
+    if q.data == "render:restart:cancel":
+        await q.answer("Reinicio cancelado.")
+        await q.edit_message_text("Reinicio de Render cancelado. El servicio no fue reiniciado.")
+        return
+    if not RENDER_API_KEY:
+        await q.answer("Falta configurar RENDER_API_KEY en Render.", show_alert=True)
+        await q.edit_message_text(
+            "❌ No puedo reiniciar Render todavía.\n\n"
+            "Configura la variable privada RENDER_API_KEY en Environment del servicio. "
+            "Créala desde Render → Account Settings → API Keys y dale permiso Services: Write."
+        )
+        return
+    if not RENDER_TARGET_SERVICE_ID:
+        await q.answer("No se encontró el ID del servicio.", show_alert=True)
+        await q.edit_message_text(
+            "❌ Falta el ID del servicio. Configura RENDER_TARGET_SERVICE_ID en Render "
+            "con el identificador que aparece en la URL del servicio (srv-...)."
+        )
+        return
+    await q.answer("Enviando solicitud de reinicio a Render…")
+    await q.edit_message_text("🔄 Solicitud de reinicio enviada. Render está reiniciando el servicio.\n\nSi hay una restauración preparada, se aplicará automáticamente durante el arranque.")
+    url = f"https://api.render.com/v1/services/{RENDER_TARGET_SERVICE_ID}/restart"
+    headers = {"Authorization": f"Bearer {RENDER_API_KEY}", "Accept": "application/json"}
+    try:
+        timeout = aiohttp.ClientTimeout(total=25)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, headers=headers) as response:
+                body = await response.text()
+                if response.status not in (200, 202):
+                    safe_body = body[:700] if body else "Sin detalles de Render."
+                    log.error("Render rechazó reinicio (HTTP %s): %s", response.status, safe_body)
+                    await context.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=f"❌ Render no aceptó el reinicio (HTTP {response.status}).\n{safe_body}\n\nComprueba que la API key tenga permiso Services: Write y que el ID del servicio sea correcto."
+                    )
+                    return
+                log.warning("Render aceptó solicitud de reinicio del servicio %s", RENDER_TARGET_SERVICE_ID)
+    except asyncio.TimeoutError:
+        log.exception("Tiempo de espera agotado al solicitar reinicio a Render")
+        await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Se agotó el tiempo de espera al contactar con Render. Comprueba el estado del servicio en el panel antes de volver a intentarlo.")
+    except Exception as exc:
+        log.exception("No se pudo solicitar reinicio a Render")
+        await context.bot.send_message(chat_id=ADMIN_ID, text=f"❌ No se pudo solicitar el reinicio: {type(exc).__name__}: {exc}")
 
 
 async def maintenance_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5618,6 +5683,7 @@ async def main():
     app.add_handler(ChatMemberHandler(welcome_channel_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(restore_callback, pattern=r"^restore:"))
     app.add_handler(CallbackQueryHandler(maintenance_callback, pattern=r"^maintenance:"))
+    app.add_handler(CallbackQueryHandler(render_restart_callback, pattern=r"^render:restart:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, prize_receipt_photo_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
