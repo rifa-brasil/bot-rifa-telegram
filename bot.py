@@ -1,5 +1,5 @@
 """
-Bot de rifas Telegram - versión 68
+Bot de rifas Telegram - versión 69
 - Varias rifas, SQLite, reservas con caducidad, historial, pagos manuales,
   panel de administración, ganador y confirmación de premio.
 - Mensajes privados opcionales desde una cuenta dedicada mediante Telethon.
@@ -1137,8 +1137,8 @@ def admin_keyboard():
             [KeyboardButton("🔒 Bloquear jugadas"), KeyboardButton("🔓 Desbloquear jugadas")],
             [KeyboardButton("💾 Crear respaldo"), KeyboardButton("♻️ Restaurar respaldo")],
             [KeyboardButton("🛠️ Poner mantenimiento"), KeyboardButton("🟢 Restablecer servicio")],
-            [KeyboardButton("🔄 Reiniciar Render")],
             [KeyboardButton("🔄 Resetear lista"), KeyboardButton("🗑️ Borrar lista")],
+            [KeyboardButton("🔄 Reiniciar Render")],
         ],
         resize_keyboard=True,
         is_persistent=True,
